@@ -78,7 +78,7 @@ only the affected tools; the server still starts and lists its catalog.
 ### Linux and macOS
 
 ```bash
-git clone <your-fork-url> starling
+git clone https://github.com/drexBaxesse/starling
 cd starling
 ./install.sh
 ```
