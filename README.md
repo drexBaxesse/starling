@@ -96,7 +96,7 @@ PYTHON=/usr/bin/python3.12 ./install.sh
 ### Windows
 
 ```powershell
-git clone <your-fork-url> starling
+git clone https://github.com/drexBaxesse/starling
 cd starling
 .\install.ps1
 ```
