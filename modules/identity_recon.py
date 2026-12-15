@@ -1,0 +1,330 @@
+# Copyright (C) 2026 drexBaxesse
+# SPDX-License-Identifier: GPL-3.0-only
+"""Identity reconnaissance: email validation/exposure hints and username search.
+
+Username enumeration prefers a local ``sherlock``/``maigret`` install (broad
+site coverage) and falls back to a small curated HTTP probe when neither tool
+is present, so the module degrades gracefully instead of failing.
+"""
+
+import hashlib
+import re
+import shutil
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+
+import cache
+import utils
+
+try:
+    import httpx
+except ImportError:  # pragma: no cover
+    httpx = None
+
+try:
+    import dns.resolver
+except ImportError:  # pragma: no cover
+    dns = None
+
+UA = "starling/0.1 (clearnet OSINT MCP; authorized research)"
+EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]{1,64}@([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$")
+USERNAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,50}$")
+
+DISPOSABLE = {
+    "mailinator.com", "guerrillamail.com", "10minutemail.com", "tempmail.com",
+    "throwawaymail.com", "yopmail.com", "trashmail.com", "sharklasers.com",
+    "getnada.com", "dispostable.com", "maildrop.cc", "fakeinbox.com",
+}
+
+# Small, stable probe set used when neither sherlock nor maigret is installed.
+PROBE_SITES = [
+    ("GitHub", "https://github.com/{}"),
+    ("GitLab", "https://gitlab.com/{}"),
+    ("Reddit", "https://www.reddit.com/user/{}"),
+    ("Keybase", "https://keybase.io/{}"),
+    ("HackerNews", "https://news.ycombinator.com/user?id={}"),
+    ("PyPI", "https://pypi.org/user/{}/"),
+    ("NPM", "https://www.npmjs.com/~{}"),
+    ("DockerHub", "https://hub.docker.com/u/{}"),
+    ("Bitbucket", "https://bitbucket.org/{}/"),
+    ("Instagram", "https://www.instagram.com/{}/"),
+]
+
+
+def _email(value):
+    text = str(value or "").strip()
+    if not EMAIL_RE.match(text):
+        raise ValueError(f"invalid email address: {value!r}")
+    return text.lower()
+
+
+def _username(value):
+    text = str(value or "").strip().lstrip("@")
+    if not USERNAME_RE.match(text):
+        raise ValueError(f"invalid username: {value!r} (allowed: A-Z a-z 0-9 . _ -)")
+    return text
+
+
+def email_validate(email: str) -> str:
+    """Validate an email syntactically and check that its domain can receive
+    mail (MX/A fallback). Flags disposable providers.
+
+    This is a passive DNS check; no message is sent. Cached 6 h.
+    """
+    try:
+        addr = _email(email)
+    except ValueError as exc:
+        return utils.error(str(exc))
+    local, domain = addr.rsplit("@", 1)
+    if dns is None:
+        return utils.error("dnspython is not installed; run: pip install dnspython")
+
+    key = f"email-check:v2:{addr}"
+
+    def produce():
+        disposable = domain in DISPOSABLE or any(
+            domain.endswith("." + provider) for provider in DISPOSABLE
+        )
+        result = {"mx": [], "a": [], "disposable": disposable}
+        resolver = dns.resolver.Resolver()
+        resolver.lifetime = 8
+        resolver.timeout = 8
+        try:
+            result["mx"] = [
+                f"{pref} {host or '.'}"
+                for pref, host in sorted(
+                    (rr.preference, rr.exchange.to_text().rstrip("."))
+                    for rr in resolver.resolve(domain, "MX", lifetime=8)
+                )
+            ]
+        except dns.resolver.NXDOMAIN:
+            result["dns"] = "nxdomain"
+            return result
+        except dns.resolver.NoAnswer:
+            result["mx"] = []
+        except dns.resolver.NoNameservers as exc:
+            # SERVFAIL/refused is transient, not proof that the domain has no MX.
+            raise RuntimeError(f"DNS lookup failed for {domain}: {exc}")
+        except Exception as exc:
+            # A timeout or resolver failure is not evidence of a dead domain;
+            # raise so the answer is not cached as "undeliverable".
+            raise RuntimeError(f"DNS lookup failed for {domain}: {exc}")
+        if not result["mx"]:
+            try:
+                result["a"] = sorted(
+                    rr.address for rr in resolver.resolve(domain, "A", lifetime=8)
+                )
+            except dns.resolver.NXDOMAIN:
+                result["a"] = []
+            except dns.resolver.NoAnswer:
+                result["a"] = []
+            except dns.resolver.NoNameservers as exc:
+                raise RuntimeError(f"DNS lookup failed for {domain}: {exc}")
+            except Exception as exc:
+                raise RuntimeError(f"DNS lookup failed for {domain}: {exc}")
+        result["null_mx"] = any(mx.endswith(" .") for mx in result["mx"])
+        result["dns"] = "ok"
+        return result
+
+    try:
+        data, hit = cache.cached(key, 21600, produce)
+    except Exception as exc:
+        return utils.error(f"email_validate {addr}: {exc}")
+
+    if data.get("dns") == "nxdomain":
+        return f"{addr}: domain does not exist (NXDOMAIN)"
+    deliverable = bool(data.get("mx") or data.get("a")) and not data.get("null_mx")
+    lines = [
+        f"email {addr}" + (" [cached]" if hit else ""),
+        f"- syntax: valid ({len(local)} local chars, domain {domain})",
+        f"- deliverable: {'yes' if deliverable else 'no MX/A records' if not data.get('null_mx') else 'no (null MX)'}",
+    ]
+    if data.get("null_mx"):
+        lines.append("- note: domain publishes a null MX (RFC 7505) and accepts no email")
+    if data.get("mx"):
+        lines.append("- MX:")
+        lines += [f"  - {m}" for m in data["mx"][:15]]
+    elif data.get("a"):
+        lines.append(f"- A fallback: {', '.join(data['a'][:5])}")
+    if data.get("disposable"):
+        lines.append("- warning: disposable/temporary email provider")
+    return utils.finalize("\n".join(lines))
+
+
+def email_gravatar(email: str) -> str:
+    """Check whether an email has a public Gravatar profile and return its
+    display name, about text and linked accounts. Cached 24 h.
+    """
+    try:
+        addr = _email(email)
+    except ValueError as exc:
+        return utils.error(str(exc))
+    if httpx is None:
+        return utils.error("httpx is not installed; run: pip install httpx")
+
+    digest = hashlib.md5(addr.encode("utf-8")).hexdigest()
+    key = f"gravatar:{digest}"
+
+    def produce():
+        with httpx.Client(timeout=15, follow_redirects=True,
+                          headers={"User-Agent": UA}) as client:
+            resp = client.get(f"https://gravatar.com/{digest}.json")
+        if resp.status_code == 404:
+            return {"found": False}
+        if resp.status_code != 200:
+            raise RuntimeError(f"gravatar HTTP {resp.status_code}")
+        payload = resp.json()
+        entries = payload.get("entry") or []
+        if not entries:
+            return {"found": False}
+        entry = entries[0]
+        accounts = []
+        for acc in entry.get("accounts", []) or []:
+            accounts.append(f"{acc.get('shortname', '?')}: {acc.get('username', '?')} "
+                            f"({acc.get('url', '')})")
+        return {
+            "found": True,
+            "hash": digest,
+            "display": entry.get("displayName") or "",
+            "about": entry.get("aboutMe") or "",
+            "profile": entry.get("profileUrl") or "",
+            "location": entry.get("currentLocation") or "",
+            "accounts": utils.cap_list(utils.dedupe(accounts), 25),
+        }
+
+    try:
+        data, hit = cache.cached(key, 86400, produce)
+    except Exception as exc:
+        return utils.error(f"email_gravatar {addr}: {exc}")
+
+    if not data.get("found"):
+        return f"no Gravatar profile for {addr} (hash {digest})"
+    lines = [f"Gravatar profile for {addr}" + (" [cached]" if hit else ""),
+             f"- hash: {digest}"]
+    for field, label in (("display", "display name"), ("about", "about"),
+                         ("location", "location"), ("profile", "profile URL")):
+        if data.get(field):
+            lines.append(f"- {label}: {utils.clean_text(data[field])[:400]}")
+    if data.get("accounts"):
+        lines.append("- linked accounts:")
+        lines += [f"  - {a}" for a in data["accounts"]]
+    return utils.finalize("\n".join(lines))
+
+
+def _run_sherlock(username):
+    """Run sherlock/maigret if present; return a list of found profiles."""
+    for tool, args in (
+        ("sherlock", ["--print-found", "--no-color", username]),
+        ("maigret", ["--no-color", "--no-progressbar", "--top-sites", "100", username]),
+    ):
+        exe = shutil.which(tool)
+        if not exe:
+            continue
+        try:
+            proc = subprocess.run(
+                [exe] + args, capture_output=True, text=True, timeout=120, check=False
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            continue
+        found = []
+        for line in (proc.stdout or "").splitlines():
+            line = line.strip()
+            if not line or "not found" in line.lower() or line.startswith("[-]"):
+                continue
+            if not re.search(r"https?://\S+", line):
+                continue
+            found.append(line[:300])
+        if found:
+            return utils.dedupe(found)
+    return []
+
+
+def username_search(username: str) -> str:
+    """Check where a username has a profile.
+
+    Uses ``sherlock`` or ``maigret`` when installed; otherwise probes a small
+    curated site list over HTTP. Results are indicative, not proof of identity.
+    Cached 12 h.
+    """
+    try:
+        name = _username(username)
+    except ValueError as exc:
+        return utils.error(str(exc))
+
+    key = f"username:v2:{name}"
+
+    def produce():
+        found = _run_sherlock(name)
+        if found:
+            return {"method": "sherlock/maigret", "found": found, "checked": None}
+        if httpx is None:
+            raise RuntimeError("httpx is not installed; run: pip install httpx")
+        deny = ("no such user", "nobody on reddit goes by that name",
+                "page not found", "user not found", "isn't available")
+        with httpx.Client(timeout=12, follow_redirects=True,
+                          headers={"User-Agent": UA}) as client:
+            def probe(item):
+                site, template = item
+                url = template.format(name)
+                try:
+                    resp = client.get(url)
+                except Exception:
+                    return None
+                body = resp.text
+                low = body.lower()
+                if resp.status_code != 200 or name.lower() not in low:
+                    return None
+                if any(marker in low for marker in deny):
+                    return None
+                title = re.search(r"(?is)<title[^>]*>(.*?)</title>", body)
+                title = title.group(1) if title else ""
+                label = "confirmed page" if name.lower() in title.lower() else "unverified"
+                if site in ("Reddit", "Instagram"):
+                    label = "unverified (login/bot wall)"
+                return f"{site} [{label}]: {url}"
+
+            with ThreadPoolExecutor(max_workers=5) as pool:
+                hits = [hit for hit in pool.map(probe, PROBE_SITES) if hit]
+        return {"method": "http probe", "found": hits, "checked": len(PROBE_SITES)}
+
+    try:
+        data, hit = cache.cached(key, 43200, produce)
+    except Exception as exc:
+        return utils.error(f"username_search {name}: {exc}")
+
+    method = data.get("method")
+    found = data.get("found") or []
+    suffix = " [cached]" if hit else ""
+    if not found:
+        scope = f"{data.get('checked')} sites" if data.get("checked") else "known sites"
+        return f"no profile found for '{name}' across {scope} ({method}){suffix}"
+    lines = [f"profiles for '{name}': {len(found)} page(s) via {method}{suffix}"]
+    lines += [f"- {item}" for item in utils.cap_list(found, 80)]
+    lines.append("- note: a handle page is not proof of identity; only signed "
+                 "proofs or official links attribute an account to a person")
+    return utils.finalize("\n".join(lines))
+
+
+def username_variants(name: str, extra_terms: str = "") -> str:
+    """Generate common username permutations (suffixes, separators, years) for
+    pivoting to other handles. Purely local; no requests are made.
+    """
+    try:
+        base = _username(name)
+    except ValueError as exc:
+        return utils.error(str(exc))
+    extra = [t.strip() for t in re.split(r"[,\s]+", str(extra_terms)) if t.strip()]
+    out = []
+    for term in [base] + extra:
+        for suffix in ("", "1", "123", "01", "_", ".", "-"):
+            candidate = f"{term}{suffix}"
+            if USERNAME_RE.match(candidate):
+                out.append(candidate)
+        for year in ("2024", "2025", "2026"):
+            candidate = f"{term}{year}"
+            if USERNAME_RE.match(candidate):
+                out.append(candidate)
+    variants = utils.cap_list(utils.dedupe(out), 60)
+    lines = [f"username variants for '{base}': {len(variants)}"]
+    lines += [f"- {v}" for v in variants]
+    return utils.finalize("\n".join(lines))
