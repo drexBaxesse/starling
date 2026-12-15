@@ -8,6 +8,8 @@ RDAP). All responses are cached and sanitized before leaving the tool.
 
 import ipaddress
 import json
+import re
+from urllib.parse import quote, urlparse
 
 import cache
 import utils
@@ -41,29 +43,42 @@ def _ip(value):
     return str(addr)
 
 
-def _client(timeout=20):
+def _client(timeout=20, headers=None):
+    merged = {"User-Agent": UA, "Accept": "application/json"}
+    if headers:
+        merged.update(headers)
     return httpx.Client(
         timeout=timeout,
         follow_redirects=True,
-        headers={"User-Agent": UA, "Accept": "application/json"},
+        headers=merged,
     )
 
 
-def _get_json(url):
+def _get_json(url, headers=None):
+    """GET JSON from *url*, spacing same-host calls via utils.throttle().
+
+    Keys travel in headers whenever the upstream supports it; the one
+    exception is Shodan's full API, which requires ``?key=`` -- error
+    messages here therefore only ever name the host, never the URL, and any
+    exception text is scrubbed before it can reach an ``[error]`` string.
+    """
     if httpx is None:
         raise RuntimeError("httpx is not installed; run: pip install httpx")
-    with _client() as client:
+    host = urlparse(str(url)).hostname or "upstream"
+    utils.throttle(url)
+    with _client(headers=headers) as client:
         resp = client.get(url)
     if resp.status_code == 429:
-        raise RuntimeError(f"rate limited (HTTP 429) by {url.split('/')[2]}")
+        raise RuntimeError(f"rate limited (HTTP 429) by {host}")
     if resp.status_code == 404:
         return None
     if resp.status_code != 200:
-        raise RuntimeError(f"HTTP {resp.status_code} from {url.split('/')[2]}")
+        raise RuntimeError(f"HTTP {resp.status_code} from {host}")
     try:
         return resp.json()
     except json.JSONDecodeError as exc:
-        raise RuntimeError(f"malformed JSON from {url.split('/')[2]}: {exc}")
+        raise RuntimeError(
+            utils.redact_secrets(f"malformed JSON from {host}: {exc}"))
 
 
 def ip_geo(ip: str) -> str:
@@ -115,46 +130,118 @@ def ip_geo(ip: str) -> str:
     return utils.finalize("\n".join(lines))
 
 
-def ip_ports(ip: str) -> str:
-    """List open ports, hostnames, CPEs and known CVEs for a public IP.
+def _normalize_shodan_full(data):
+    services = []
+    for entry in data.get("data", []) or []:
+        if not isinstance(entry, dict):
+            continue
+        port = entry.get("port")
+        transport = str(entry.get("transport") or "tcp")
+        product = str(entry.get("product") or "").strip()
+        version = str(entry.get("version") or "").strip()
+        label = f"{port}/{transport}".strip("/")
+        if product:
+            label += f" {product}"
+        if version:
+            label += f" {version}"
+        if label.strip("/"):
+            services.append(label.strip())
+    return {
+        "ports": sorted({int(p) for p in (data.get("ports") or []) if str(p).isdigit()}),
+        "hostnames": utils.cap_list(utils.dedupe(data.get("hostnames", [])), 40),
+        "os": str(data.get("os") or ""),
+        "org": str(data.get("org") or ""),
+        "isp": str(data.get("isp") or ""),
+        "asn": str(data.get("asn") or ""),
+        "last_update": str(data.get("last_update") or ""),
+        "vulns": utils.cap_list(sorted(utils.dedupe(data.get("vulns", []) or [])), 60),
+        "services": utils.cap_list(utils.dedupe(services), 25),
+    }
 
-    Uses Shodan InternetDB (free, no API key). An empty result means Shodan has
-    no observation for the address, not that it is unused. Cached 24 h.
+
+def ip_ports(ip: str) -> str:
+    """List open ports, hostnames, services (CPE) and known CVEs for a public IP.
+
+    Uses Shodan InternetDB (free, no API key) by default and, when
+    ``STARLING_SHODAN_KEY`` is configured server-side, transparently enriches
+    the answer with the full Shodan host record. An empty result means Shodan
+    has no observation for the address, not that it is unused. Cached 24 h.
     """
     try:
         addr = _ip(ip)
     except ValueError as exc:
         return utils.error(str(exc))
 
-    key = f"internetdb:{addr}"
+    shodan_key = utils.secrets.get("shodan")
+    suffix = ":shodan-full" if shodan_key else ""
+    key = f"internetdb:{addr}{suffix}"
 
     def produce():
         data = _get_json(f"https://internetdb.shodan.io/{addr}")
         if not data:
-            return {"ports": [], "hostnames": [], "cpes": [], "vulns": [], "tags": []}
-        return {
-            "ports": sorted(int(p) for p in data.get("ports", []) if str(p).isdigit()),
-            "hostnames": utils.cap_list(utils.dedupe(data.get("hostnames", [])), 40),
-            "cpes": utils.cap_list(utils.dedupe(data.get("cpes", [])), 40),
-            "vulns": utils.cap_list(sorted(utils.dedupe(data.get("vulns", []))), 60),
-            "tags": utils.cap_list(utils.dedupe(data.get("tags", [])), 20),
-        }
+            result = {"ports": [], "hostnames": [], "cpes": [], "vulns": [], "tags": []}
+        else:
+            result = {
+                "ports": sorted(int(p) for p in data.get("ports", []) if str(p).isdigit()),
+                "hostnames": utils.cap_list(utils.dedupe(data.get("hostnames", [])), 40),
+                "cpes": utils.cap_list(utils.dedupe(data.get("cpes", [])), 40),
+                "vulns": utils.cap_list(sorted(utils.dedupe(data.get("vulns", []))), 60),
+                "tags": utils.cap_list(utils.dedupe(data.get("tags", [])), 20),
+            }
+        result["full"] = None
+        result["full_checked"] = bool(shodan_key)
+        if shodan_key:
+            # Shodan's full API only accepts the key as ?key=...; errors from
+            # _get_json name the host only, and utils.error/finalize scrub
+            # any residual credential pattern before output or caching.
+            full_url = (f"https://api.shodan.io/shodan/host/{quote(addr)}"
+                        f"?key={quote(shodan_key, safe='')}")
+            full_data = _get_json(full_url)
+            if full_data:
+                result["full"] = _normalize_shodan_full(full_data)
+        return result
 
     try:
         data, hit = cache.cached(key, 86400, produce)
     except Exception as exc:
         return utils.error(f"ip_ports {addr}: {exc}")
 
-    if not any(data.get(k) for k in ("ports", "hostnames", "cpes", "vulns", "tags")):
-        return f"Shodan InternetDB has no observations for {addr}" + (" [cached]" if hit else "")
-    lines = [f"Shodan InternetDB {addr}" + (" [cached]" if hit else "")]
-    lines.append(f"- open ports: {', '.join(map(str, data['ports'])) or 'none recorded'}")
-    for field, label in (("hostnames", "hostnames"), ("cpes", "services (CPE)"),
-                         ("tags", "tags"), ("vulns", "CVEs")):
-        values = data.get(field) or []
-        if values:
-            lines.append(f"- {label}:")
-            lines += [f"  - {v}" for v in values]
+    full = data.get("full") or {}
+    has_internetdb = any(data.get(k) for k in ("ports", "hostnames", "cpes", "vulns", "tags"))
+    has_full = any(full.get(k) for k in ("ports", "hostnames", "services", "vulns",
+                                         "os", "org", "isp", "asn"))
+    if not has_internetdb and not has_full:
+        message = f"Shodan InternetDB has no observations for {addr}"
+        if data.get("full_checked"):
+            message += "; Shodan full API returned no usable record either"
+        return message + (" [cached]" if hit else "")
+    header = f"Shodan InternetDB {addr}"
+    if full:
+        header += " (+ optional Shodan API)"
+    lines = [header + (" [cached]" if hit else "")]
+    if has_internetdb:
+        lines.append(f"- open ports: {', '.join(map(str, data['ports'])) or 'none recorded'}")
+        for field, label in (("hostnames", "hostnames"), ("cpes", "services (CPE)"),
+                             ("tags", "tags"), ("vulns", "CVEs")):
+            values = data.get(field) or []
+            if values:
+                lines.append(f"- {label}:")
+                lines += [f"  - {v}" for v in values]
+    if full:
+        lines.append("- Shodan full record:")
+        if full.get("ports"):
+            lines.append(f"  - open ports (full): {', '.join(map(str, full['ports']))}")
+        for field, label in (("os", "os"), ("org", "org"), ("isp", "isp"),
+                             ("asn", "asn"), ("last_update", "last update")):
+            if full.get(field):
+                lines.append(f"  - {label}: {full[field]}")
+        if full.get("services"):
+            lines.append("  - services:")
+            lines += [f"    - {s}" for s in full["services"]]
+        if full.get("vulns"):
+            lines.append(f"  - CVEs (full): {', '.join(map(str, full['vulns']))}")
+        if full.get("hostnames"):
+            lines.append(f"  - hostnames (full): {', '.join(map(str, full['hostnames']))}")
     return utils.finalize("\n".join(lines))
 
 
@@ -250,3 +337,151 @@ def ip_rdap(ip: str) -> str:
         lines.append("- abuse/contacts:")
         lines += [f"  - {e}" for e in data["entities"]]
     return utils.finalize("\n".join(lines))
+
+
+def _asn_label(value):
+    digits = re.sub(r"\D", "", str(value or ""))
+    return f"AS{digits}" if digits else str(value or "")
+
+
+def ip_bgp(ip: str) -> str:
+    """Return BGP announcement data for a public IP via RIPEstat.
+
+    Reports the announced CIDR prefix, originating ASN and holder.
+    Indicator: public IPv4/IPv6 address (non-public ranges are rejected).
+    Cached 24 h.
+    """
+    try:
+        addr = _ip(ip)
+    except ValueError as exc:
+        return utils.error(str(exc))
+
+    key = f"ripestat-bgp:{addr}"
+
+    def produce():
+        resource = quote(addr, safe=":")
+        info = _get_json(
+            f"https://stat.ripe.net/data/network-info/data.json?resource={resource}")
+        if not info or not isinstance(info.get("data"), dict):
+            return {"status": "notfound"}
+        block = info["data"]
+        asns = block.get("asns") or []
+        asn = _asn_label(asns[0]) if asns else ""
+        holder = ""
+        if asn:
+            overview = _get_json(
+                "https://stat.ripe.net/data/as-overview/data.json"
+                f"?resource={quote(asn, safe='')}")
+            if isinstance(overview, dict) and isinstance(overview.get("data"), dict):
+                holder = str(overview["data"].get("holder") or "")
+        return {
+            "status": "ok",
+            "prefix": str(block.get("prefix") or ""),
+            "asn": asn,
+            "holder": holder,
+        }
+
+    try:
+        data, hit = cache.cached(key, 86400, produce)
+    except Exception as exc:
+        return utils.error(f"ip_bgp {addr}: {exc}")
+
+    if data.get("status") != "ok":
+        return f"no RIPEstat BGP data for {addr}" + (" [cached]" if hit else "")
+    lines = [f"BGP {addr}" + (" [cached]" if hit else "")]
+    if data.get("prefix"):
+        lines.append(f"- announced prefix: {data['prefix']}")
+    if data.get("asn"):
+        lines.append(f"- origin ASN: {data['asn']}")
+    if data.get("holder"):
+        lines.append(f"- holder: {data['holder']}")
+    if len(lines) == 1:
+        lines.append("- RIPEstat returned no prefix/ASN data")
+    return utils.finalize("\n".join(lines))
+
+
+_DOMAIN_TOKEN_RE = re.compile(
+    r"^(?=.{1,253}$)([A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?\.)+[A-Za-z]{2,63}$")
+_HASH_RE = re.compile(r"^[a-fA-F0-9]{32}$|^[a-fA-F0-9]{40}$|^[a-fA-F0-9]{64}$")
+
+
+def _vt_kind(text):
+    """Classify a VirusTotal indicator as (kind, target) or raise ValueError."""
+    raw = str(text or "").strip().rstrip(".").lower()
+    try:
+        return "ip", _ip(raw)
+    except ValueError:
+        pass
+    if _HASH_RE.match(raw):
+        return "file", raw
+    if _DOMAIN_TOKEN_RE.match(raw):
+        return "domain", raw
+    raise ValueError(f"invalid VirusTotal indicator: {text!r} "
+                     "(use a public IP, domain, or MD5/SHA1/SHA256 hash)")
+
+
+def virustotal_lookup(indicator: str) -> str:
+    """Look up an IP, domain or file hash on VirusTotal (API v3).
+
+    Optional-key tool: it is only registered when ``STARLING_VT_KEY`` is
+    configured server-side, and the key is sent in the ``x-apikey`` header,
+    never as a tool argument or in the URL. Cached 24 h.
+    """
+    vt_key = utils.secrets.get("vt")
+    if not vt_key:
+        return utils.error("virustotal_lookup requires STARLING_VT_KEY to be "
+                           "configured server-side (see .env.example)")
+    try:
+        kind, target = _vt_kind(indicator)
+    except ValueError as exc:
+        return utils.error(str(exc))
+
+    endpoints = {
+        "ip": "https://www.virustotal.com/api/v3/ip-addresses/",
+        "domain": "https://www.virustotal.com/api/v3/domains/",
+        "file": "https://www.virustotal.com/api/v3/files/",
+    }
+    key = f"virustotal:{kind}:{target}"
+
+    def produce():
+        data = _get_json(endpoints[kind] + quote(target, safe=""),
+                         headers={"x-apikey": vt_key})
+        if not data:
+            return {"status": "notfound", "kind": kind, "target": target}
+        attrs = {}
+        if isinstance(data, dict):
+            inner = data.get("data") if isinstance(data.get("data"), dict) else {}
+            attrs = inner.get("attributes") or data.get("attributes") or data
+        if not isinstance(attrs, dict):
+            attrs = {}
+        fields = {}
+        for field in ("as_owner", "asn", "country", "network", "reputation",
+                      "last_analysis_stats", "tags", "total_votes",
+                      "names", "magic", "meaningful_name", "md5", "sha1",
+                      "sha256", "type_description"):
+            value = attrs.get(field)
+            if value in (None, "", [], {}):
+                continue
+            if isinstance(value, dict):
+                value = ", ".join(f"{k}={v}" for k, v in sorted(value.items()))
+            elif isinstance(value, list):
+                value = ", ".join(str(v) for v in value[:15])
+            fields[field] = utils.clean_text(str(value))[:300]
+        return {"status": "ok", "kind": kind, "target": target, "fields": fields}
+
+    try:
+        data, hit = cache.cached(key, 86400, produce)
+    except Exception as exc:
+        return utils.error(f"virustotal_lookup {target}: {exc}")
+
+    if data.get("status") != "ok":
+        return f"no VirusTotal report for {target} ({kind})" + (" [cached]" if hit else "")
+    lines = [f"VirusTotal {kind} {target}" + (" [cached]" if hit else "")]
+    for field, value in (data.get("fields") or {}).items():
+        lines.append(f"- {field.replace('_', ' ')}: {value}")
+    if len(lines) == 1:
+        lines.append("- VirusTotal returned no summary fields")
+    return utils.finalize("\n".join(lines))
+
+
+vt_lookup = virustotal_lookup

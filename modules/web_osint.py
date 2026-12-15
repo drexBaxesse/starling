@@ -12,7 +12,7 @@ import ipaddress
 import os
 import re
 import socket
-from urllib.parse import urljoin, urlparse
+from urllib.parse import quote, urljoin, urlparse
 
 import cache
 import utils
@@ -411,4 +411,90 @@ def web_search(query: str, max_results: int = 10) -> str:
         lines.append(f"   {row['url']}")
         if row.get("snippet"):
             lines.append(f"   {row['snippet']}")
+    return utils.finalize("\n".join(lines))
+
+
+_DOMAIN_LABEL_RE = re.compile(
+    r"^(?=.{1,253}$)([A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?\.)+[A-Za-z]{2,63}$")
+
+
+def _bare_domain(value):
+    """Extract and validate a bare domain from a domain-or-URL indicator."""
+    text = str(value or "").strip().lower()
+    if "://" in text:
+        text = urlparse(text).hostname or ""
+    else:
+        text = text.split("/", 1)[0].split(":", 1)[0]
+    text = text.strip(".").removeprefix("*.")
+    if not _DOMAIN_LABEL_RE.match(text):
+        raise ValueError(f"invalid domain: {value!r}")
+    return text
+
+
+def wayback_urls(domain: str, limit: int = 50) -> str:
+    """List historical URLs for a domain from the Internet Archive CDX API.
+
+    Uses ``collapse=urlkey`` so each distinct URL is returned once, with its
+    earliest timestamp and status code. Indicator: bare domain (a URL's host
+    is also accepted). Cached 24 h; non-200 responses are errors, never
+    cached as an empty archive.
+    """
+    try:
+        name = _bare_domain(domain)
+        cap = max(1, min(int(limit), 200))
+    except ValueError as exc:
+        return utils.error(str(exc))
+    if httpx is None:
+        return utils.error("httpx is not installed; run: pip install httpx")
+
+    key = f"wayback:{name}:{cap}"
+
+    def produce():
+        utils.throttle("https://web.archive.org/")
+        url = ("https://web.archive.org/cdx/search/cdx"
+               f"?url={quote(name, safe='')}&output=json"
+               "&fl=timestamp,original,statuscode&collapse=urlkey"
+               f"&limit={cap}")
+        with httpx.Client(timeout=30, follow_redirects=True,
+                          headers={"User-Agent": UA,
+                                   "Accept": "application/json"}) as client:
+            resp = client.get(url)
+        if resp.status_code == 429:
+            raise RuntimeError("Wayback CDX rate limited (HTTP 429); retry later")
+        if resp.status_code != 200:
+            raise RuntimeError(f"Wayback CDX HTTP {resp.status_code}")
+        try:
+            rows = resp.json()
+        except ValueError as exc:
+            raise RuntimeError(f"Wayback CDX returned non-JSON data: {exc}")
+        entries, seen = [], set()
+        for row in rows if isinstance(rows, list) else []:
+            if not isinstance(row, (list, tuple)) or len(row) < 2:
+                continue
+            if row[0] == "timestamp" and len(row) >= 3 and row[1] == "original":
+                continue  # header row of the CDX JSON array
+            timestamp = str(row[0])[:30]
+            original = str(row[1])[:500]
+            status = str(row[2])[:10] if len(row) > 2 else ""
+            if not original or original in seen:
+                continue
+            seen.add(original)
+            entries.append({"timestamp": timestamp, "url": original, "status": status})
+            if len(entries) >= cap:
+                break
+        return {"domain": name, "entries": entries}
+
+    try:
+        data, hit = cache.cached(key, 86400, produce)
+    except Exception as exc:
+        return utils.error(f"wayback_urls {name}: {exc}")
+
+    entries = data.get("entries") or []
+    suffix = " [cached]" if hit else ""
+    if not entries:
+        return f"no archived URLs found for {name}{suffix}"
+    lines = [f"Wayback URLs for {name}: {len(entries)} unique{suffix}"]
+    for entry in entries:
+        status = entry.get("status") or "?"
+        lines.append(f"- {entry['timestamp']} [{status}] {entry['url']}")
     return utils.finalize("\n".join(lines))

@@ -55,6 +55,21 @@ def _session():
         conn.close()
 
 
+def _safe_key(key):
+    return utils.redact_secrets(str(key))
+
+
+def _redacted(value):
+    """Deep-redact strings so secret values never reach starling_cache.db."""
+    if isinstance(value, str):
+        return utils.redact_secrets(value)
+    if isinstance(value, dict):
+        return {utils.redact_secrets(str(k)): _redacted(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_redacted(v) for v in value]
+    return value
+
+
 def get(key):
     """Return the cached value for *key*, or ``None`` if absent/expired."""
     value, _hit = _read(key)
@@ -63,6 +78,7 @@ def get(key):
 
 def _read(key):
     """Return ``(value, hit)``; distinguishes a cached ``None`` from a miss."""
+    key = _safe_key(key)
     now = time.time()
     try:
         with _LOCK:
@@ -83,6 +99,8 @@ def _read(key):
 
 def set(key, value, ttl=3600):
     """Store *value* under *key* for *ttl* seconds. Returns True on success."""
+    key = _safe_key(key)
+    value = _redacted(value)
     now = time.time()
     try:
         raw = json.dumps(value, ensure_ascii=False, default=str)
@@ -144,4 +162,4 @@ def stats():
             "expired": total - live,
         }
     except sqlite3.Error as exc:
-        return {"db": DB_PATH, "error": str(exc)}
+        return {"db": DB_PATH, "error": utils.redact_secrets(str(exc))}

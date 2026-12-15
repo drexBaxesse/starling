@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import quote
 
 import cache
 import utils
@@ -327,4 +328,233 @@ def username_variants(name: str, extra_terms: str = "") -> str:
     variants = utils.cap_list(utils.dedupe(out), 60)
     lines = [f"username variants for '{base}': {len(variants)}"]
     lines += [f"- {v}" for v in variants]
+    return utils.finalize("\n".join(lines))
+
+
+def _github_client():
+    headers = {"User-Agent": UA, "Accept": "application/vnd.github+json"}
+    token = utils.secrets.get("github")
+    if token:
+        # Sent as a header, never in the URL and never as a tool argument.
+        headers["Authorization"] = f"Bearer {token}"
+    return httpx.Client(timeout=20, follow_redirects=True, headers=headers)
+
+
+def _github_get(client, url, allow_404=False):
+    resp = client.get(url)
+    if resp.status_code in (403, 429):
+        raise RuntimeError(f"GitHub rate limited or forbidden (HTTP {resp.status_code}); "
+                           "retry later")
+    if resp.status_code == 404 and allow_404:
+        return None
+    if resp.status_code != 200:
+        raise RuntimeError(f"GitHub HTTP {resp.status_code}")
+    return resp.json()
+
+
+def github_osint(username: str) -> str:
+    """Fetch public GitHub profile, repositories and public-event emails.
+
+    Uses the unauthenticated GitHub REST API by default; when
+    ``STARLING_GITHUB_KEY`` is configured server-side the token is attached
+    as an ``Authorization: Bearer`` header. Extracts profile metadata,
+    blog/company, organizations (profile mentions + event orgs), top public
+    repos and commit author emails from public events. Indicator: username.
+    Cached 1 h.
+    """
+    try:
+        name = _username(username)
+    except ValueError as exc:
+        return utils.error(str(exc))
+    if httpx is None:
+        return utils.error("httpx is not installed; run: pip install httpx")
+
+    key = f"github:{name.lower()}"
+
+    def produce():
+        utils.throttle("https://api.github.com/")
+        user_url = f"https://api.github.com/users/{quote(name, safe='')}"
+        with _github_client() as client:
+            profile = _github_get(client, user_url, allow_404=True)
+            if profile is None:
+                return {"found": False, "login": name}
+            repos_raw = _github_get(client, f"{user_url}/repos?per_page=100&type=owner")
+            events_raw = _github_get(client, f"{user_url}/events/public?per_page=100")
+
+        repos = []
+        for repo in repos_raw if isinstance(repos_raw, list) else []:
+            if not isinstance(repo, dict):
+                continue
+            try:
+                stars = int(repo.get("stargazers_count") or 0)
+            except (TypeError, ValueError):
+                stars = 0
+            repos.append({
+                "name": str(repo.get("name") or ""),
+                "url": str(repo.get("html_url") or ""),
+                "description": utils.clean_text(repo.get("description") or "")[:200],
+                "homepage": str(repo.get("homepage") or ""),
+                "language": str(repo.get("language") or ""),
+                "stars": stars,
+            })
+        repos = [r for r in repos if r["name"]]
+        repos.sort(key=lambda r: (-r["stars"], r["name"].lower()))
+
+        emails, orgs = [], []
+        for event in events_raw if isinstance(events_raw, list) else []:
+            if not isinstance(event, dict):
+                continue
+            org = event.get("org")
+            if isinstance(org, dict) and org.get("login"):
+                orgs.append(str(org["login"]))
+            payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+            for commit in payload.get("commits", []) or []:
+                if isinstance(commit, dict):
+                    author = commit.get("author") if isinstance(commit.get("author"), dict) else {}
+                    email = str(author.get("email") or "").strip()
+                    if "@" in email:
+                        emails.append(email)
+        company = str(profile.get("company") or "")
+        for mention in re.split(r"[,\s]+", company):
+            mention = mention.strip().lstrip("@")
+            if mention:
+                orgs.append(mention)
+
+        return {
+            "found": True,
+            "profile": {
+                field: profile.get(field)
+                for field in ("login", "name", "company", "blog", "location",
+                              "email", "bio", "twitter_username", "html_url",
+                              "public_repos", "public_gists", "followers",
+                              "following", "created_at", "type")
+            },
+            "repos": repos[:30],
+            "repo_count": len(repos),
+            "emails": utils.cap_list(utils.dedupe(emails), 25),
+            "organizations": utils.cap_list(utils.dedupe(orgs), 25),
+        }
+
+    try:
+        data, hit = cache.cached(key, 3600, produce)
+    except Exception as exc:
+        return utils.error(f"github_osint {name}: {exc}")
+
+    if not data.get("found"):
+        return f"no public GitHub profile for '{name}'" + (" [cached]" if hit else "")
+    profile = data.get("profile") or {}
+    lines = [f"GitHub @{profile.get('login') or name}" + (" [cached]" if hit else "")]
+    for field, label in (("name", "name"), ("company", "company"), ("blog", "blog/website"),
+                         ("location", "location"), ("email", "public email"),
+                         ("twitter_username", "twitter"), ("bio", "bio"),
+                         ("html_url", "url"), ("created_at", "created")):
+        value = profile.get(field)
+        if value:
+            lines.append(f"- {label}: {value}")
+    counts = ", ".join(
+        f"{label}={profile[field]}"
+        for field, label in (("public_repos", "repos"), ("followers", "followers"),
+                             ("following", "following"))
+        if profile.get(field) is not None
+    )
+    if counts:
+        lines.append(f"- {counts}")
+    if data.get("organizations"):
+        lines.append("- organizations: " + ", ".join(data["organizations"]))
+    repos = data.get("repos") or []
+    if repos:
+        lines.append(f"- public repositories ({data.get('repo_count', len(repos))} total, "
+                     f"top {len(repos)} by stars):")
+        for repo in repos:
+            bits = [repo["name"]]
+            if repo.get("language"):
+                bits.append(repo["language"])
+            if repo.get("stars"):
+                bits.append(f"{repo['stars']} stars")
+            line = "  - " + " · ".join(bits)
+            if repo.get("url"):
+                line += f" ({repo['url']})"
+            if repo.get("description"):
+                line += f" — {repo['description']}"
+            if repo.get("homepage"):
+                line += f" [homepage: {repo['homepage']}]"
+            lines.append(line)
+    else:
+        lines.append("- public repositories: none listed")
+    if data.get("emails"):
+        lines.append("- commit author emails (from public events):")
+        lines += [f"  - {e}" for e in data["emails"]]
+    return utils.finalize("\n".join(lines))
+
+
+def hibp_lookup(email: str) -> str:
+    """Check an email against Have I Been Pwned breach records.
+
+    Optional-key tool: only registered when ``STARLING_HIBP_KEY`` is
+    configured server-side; the key is sent in the ``hibp-api-key`` header.
+    Indicator: email address. Cached 24 h.
+    """
+    hibp_key = utils.secrets.get("hibp")
+    if not hibp_key:
+        return utils.error("hibp_lookup requires STARLING_HIBP_KEY to be "
+                           "configured server-side (see .env.example)")
+    try:
+        addr = _email(email)
+    except ValueError as exc:
+        return utils.error(str(exc))
+    if httpx is None:
+        return utils.error("httpx is not installed; run: pip install httpx")
+
+    key = f"hibp:{addr}"
+
+    def produce():
+        utils.throttle("https://haveibeenpwned.com/")
+        headers = {"User-Agent": UA, "Accept": "application/json",
+                   "hibp-api-key": hibp_key}
+        with httpx.Client(timeout=20, follow_redirects=True, headers=headers) as client:
+            resp = client.get(
+                "https://haveibeenpwned.com/api/v3/breachedaccount/"
+                + quote(addr, safe=""))
+        if resp.status_code == 404:
+            return {"found": False, "breaches": []}
+        if resp.status_code in (401, 403):
+            raise RuntimeError(f"HIBP rejected the configured API key (HTTP {resp.status_code})")
+        if resp.status_code == 429:
+            raise RuntimeError("HIBP rate limited (HTTP 429); retry later")
+        if resp.status_code != 200:
+            raise RuntimeError(f"HIBP HTTP {resp.status_code}")
+        payload = resp.json()
+        breaches = []
+        for item in payload if isinstance(payload, list) else []:
+            if not isinstance(item, dict):
+                continue
+            breaches.append({
+                "name": str(item.get("Name") or item.get("Title") or ""),
+                "title": str(item.get("Title") or ""),
+                "domain": str(item.get("Domain") or ""),
+                "date": str(item.get("BreachDate") or item.get("AddedDate") or ""),
+                "data_classes": utils.cap_list(
+                    [str(c) for c in (item.get("DataClasses") or [])], 20),
+                "description": utils.clean_text(item.get("Description") or "")[:300],
+            })
+        return {"found": bool(breaches), "breaches": breaches[:50]}
+
+    try:
+        data, hit = cache.cached(key, 86400, produce)
+    except Exception as exc:
+        return utils.error(f"hibp_lookup {addr}: {exc}")
+
+    suffix = " [cached]" if hit else ""
+    breaches = data.get("breaches") or []
+    if not breaches:
+        return f"no HIBP breach records for {addr}{suffix}"
+    lines = [f"HIBP breaches for {addr}: {len(breaches)}{suffix}"]
+    for breach in breaches:
+        label = breach.get("title") or breach.get("name") or "unknown breach"
+        meta = " · ".join(part for part in (breach.get("domain"), breach.get("date")) if part)
+        lines.append(f"- {label}" + (f" ({meta})" if meta else ""))
+        if breach.get("data_classes"):
+            lines.append(f"  - data classes: {', '.join(breach['data_classes'])}")
+        if breach.get("description"):
+            lines.append(f"  - {breach['description']}")
     return utils.finalize("\n".join(lines))

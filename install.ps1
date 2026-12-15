@@ -33,6 +33,22 @@ function Write-Say([string]$Message) {
 $Project = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $Project
 
+# Optional API keys live in .env (git-ignored). Initialize it from the
+# documented template if missing; Starling also works 100% keyless.
+$EnvFile = Join-Path $Project ".env"
+$EnvExample = Join-Path $Project ".env.example"
+if ((-not (Test-Path $EnvFile)) -and (Test-Path $EnvExample)) {
+    Copy-Item $EnvExample $EnvFile
+    Write-Say "Created .env from .env.example (add optional API keys there; never commit it)"
+}
+if (Test-Path $EnvFile) {
+    try {
+        icacls $EnvFile /inheritance:r /grant:r "$($env:USERNAME):F" | Out-Null
+    } catch {
+        Write-Say "Warning: could not restrict .env ACLs automatically; keep it private."
+    }
+}
+
 if (-not $Python) {
     foreach ($candidate in @("py", "python", "python3")) {
         $found = Get-Command $candidate -ErrorAction SilentlyContinue
@@ -94,13 +110,21 @@ env = {
     "STARLING_REPORT_DIR": os.path.join(project, "reports"),
 }
 
+# Optional server-side API keys. Prefer the project .env file (created by
+# install.ps1, ACL-restricted, git-ignored); client configs that support
+# secret injection may instead use {env:VAR} / {file:path} placeholders.
+env_with_secrets = dict(env)
+env_with_secrets["STARLING_SHODAN_KEY"] = "{env:STARLING_SHODAN_KEY}"
+env_with_secrets["STARLING_GITHUB_KEY_FILE"] = "{file:" + os.path.join(
+    project, "secrets", "github.key") + "}"
+
 opencode = {
     "mcp": {
         "starling": {
             "type": "local",
             "command": [venv_py, server],
             "enabled": True,
-            "environment": env,
+            "environment": env_with_secrets,
             "timeout": 170000,
         }
     }
@@ -111,7 +135,7 @@ claude_desktop = {
         "starling": {
             "command": venv_py,
             "args": [server],
-            "env": env,
+            "env": env_with_secrets,
         }
     }
 }
@@ -150,6 +174,15 @@ print(f"Claude Desktop  ->  {desktop_path}")
 print('Merge "mcpServers" into that file, then restart Claude Desktop:')
 print("=" * 72)
 print(json.dumps(claude_desktop, indent=2))
+print("=" * 72)
+print("Optional API keys (zero-leak):")
+print("  Easiest: fill in " + os.path.join(project, ".env")
+      + " (git-ignored) — the server loads it server-side.")
+print('  Client injection examples shown above: "{env:STARLING_SHODAN_KEY}" '
+      'and "{file:<PROJECT_DIR>\\secrets\\github.key}".')
+print("  Keys are never tool arguments and are redacted from all output/cache.")
+print("  Check configuration any time with the keyless starling_status tool.")
+print("=" * 72)
 print()
 '@
 

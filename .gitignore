@@ -22,6 +22,8 @@ reports/
 .env
 .env.*
 !.env.example
+*.key
+secrets/
 *.local.json
 config.local.*
 

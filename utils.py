@@ -10,6 +10,9 @@ import html
 import json
 import os
 import re
+import threading
+import time
+from urllib.parse import quote, urlparse
 
 try:  # optional; a regex fallback is used when BeautifulSoup is absent
     from bs4 import BeautifulSoup
@@ -27,6 +30,408 @@ def _env_int(primary, legacy, default):
 
 MAX_CHARS = _env_int("STARLING_MAX_CHARS", "OSINT_MAX_CHARS", 3500)
 DEFAULT_LIST_CAP = _env_int("STARLING_LIST_CAP", "OSINT_LIST_CAP", 100)
+
+PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# --------------------------------------------------------------------------- #
+# Optional API-key secrets (zero-leak by design)
+# --------------------------------------------------------------------------- #
+# Starling is 100% functional with no API keys. Keys, when configured, are
+# read server-side only -- from the environment (``STARLING_<SERVICE>_KEY``),
+# from a Docker/systemd-style file secret (``STARLING_<SERVICE>_KEY_FILE``),
+# or from a project ``.env`` file used as a fallback for names that are not
+# already set in the environment. Secret *values* are never accepted as tool
+# parameters, never returned by any tool, and are scrubbed from every output
+# (see ``redact_secrets`` / ``finalize``) before they can reach the model or
+# the SQLite cache.
+
+_SERVICE_ALIASES = {
+    "SHODAN": "SHODAN",
+    "VT": "VT",
+    "VIRUSTOTAL": "VT",
+    "VIRUS_TOTAL": "VT",
+    "GITHUB": "GITHUB",
+    "GH": "GITHUB",
+    "HIBP": "HIBP",
+    "HAVEIBEENPWNED": "HIBP",
+    "HAVE_I_BEEN_PWNED": "HIBP",
+    "SECURITYTRAILS": "SECURITYTRAILS",
+    "SECURITY_TRAILS": "SECURITYTRAILS",
+}
+# Canonical service id -> every env-var suffix that may hold its key.
+_SERVICE_ENV_SUFFIXES = {
+    "SHODAN": ("SHODAN",),
+    "VT": ("VT", "VIRUSTOTAL"),
+    "GITHUB": ("GITHUB",),
+    "HIBP": ("HIBP", "HAVEIBEENPWNED"),
+    "SECURITYTRAILS": ("SECURITYTRAILS",),
+}
+KNOWN_SERVICES = tuple(_SERVICE_ENV_SUFFIXES)
+
+
+def _canonical_service(service):
+    text = str(service or "").strip().upper().replace("-", "_")
+    if text.startswith("STARLING_"):
+        text = text[len("STARLING_"):]
+    if text.endswith("_KEY_FILE"):
+        text = text[: -len("_KEY_FILE")]
+    elif text.endswith("_KEY"):
+        text = text[: -len("_KEY")]
+    return _SERVICE_ALIASES.get(text, text)
+
+
+def _parse_dotenv(path):
+    """Parse a ``KEY=value`` dotenv file with zero dependencies.
+
+    Blank lines and ``#`` comments are ignored, an optional ``export ``
+    prefix is accepted, and matching single/double quotes around a value are
+    stripped. Malformed lines are skipped rather than raising.
+    """
+    values = {}
+    try:
+        with open(path, encoding="utf-8-sig") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return values
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].lstrip()
+        if "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", key):
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        elif " #" in value:  # trailing comment on an unquoted value
+            value = value.split(" #", 1)[0].rstrip()
+        values[key] = value
+    return values
+
+
+def _read_secret_file(path):
+    try:
+        with open(os.path.expanduser(str(path)), encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
+class Secrets:
+    """Server-side-only access to optional API keys.
+
+    ``environ`` defaults to the live ``os.environ`` mapping, so keys set by
+    the MCP client at launch (or injected via ``{env:VAR}`` / ``{file:path}``
+    client config) are honoured. Keys not present in the environment fall
+    back to ``STARLING_<SERVICE>_KEY_FILE`` file secrets and finally to the
+    project ``.env`` file (``<PROJECT_DIR>/.env`` unless overridden).
+    """
+
+    def __init__(self, environ=None, dotenv_path=None, env_file=None,
+                 project_dir=None):
+        self._environ = os.environ if environ is None else environ
+        if dotenv_path or env_file:
+            self.dotenv_path = os.path.abspath(
+                os.path.expanduser(str(dotenv_path or env_file)))
+        elif project_dir:
+            self.dotenv_path = os.path.join(
+                os.path.abspath(os.path.expanduser(str(project_dir))), ".env")
+        else:
+            override = (self._environ.get("STARLING_ENV_FILE")
+                        or self._environ.get("STARLING_DOTENV"))
+            if override:
+                self.dotenv_path = os.path.abspath(os.path.expanduser(str(override)))
+            else:
+                # Resolved through the module global so tests/tools can point
+                # utils.PROJECT_DIR at a fixture directory.
+                self.dotenv_path = os.path.join(
+                    globals().get("PROJECT_DIR", PROJECT_DIR), ".env")
+        self._dotenv = {}
+        self._dotenv_stamp = None
+        self.reload()
+
+    # -- .env handling ---------------------------------------------------- #
+    def _stamp(self):
+        try:
+            st = os.stat(self.dotenv_path)
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def reload(self):
+        self._dotenv = _parse_dotenv(self.dotenv_path)
+        self._dotenv_stamp = self._stamp()
+        return self._dotenv
+
+    def _refresh_dotenv(self):
+        if self._stamp() != self._dotenv_stamp:
+            self.reload()
+
+    # -- lookup ----------------------------------------------------------- #
+    def _env_names(self, canonical):
+        suffixes = _SERVICE_ENV_SUFFIXES.get(canonical, (canonical,))
+        return [f"STARLING_{suffix}_KEY" for suffix in suffixes]
+
+    def _file_env_names(self, canonical):
+        suffixes = _SERVICE_ENV_SUFFIXES.get(canonical, (canonical,))
+        return [f"STARLING_{suffix}_KEY_FILE" for suffix in suffixes]
+
+    def get(self, service, default=""):
+        """Return the configured key for *service*, or *default*.
+
+        Precedence: environment variable, ``*_KEY_FILE`` file secret, then
+        the ``.env`` fallback (only consulted for names not already set in
+        the environment).
+        """
+        canonical = _canonical_service(service)
+        self._refresh_dotenv()
+        for name in self._env_names(canonical):
+            value = self._environ.get(name)
+            if value is not None and str(value).strip():
+                return str(value).strip()
+        for name in self._file_env_names(canonical):
+            path = self._environ.get(name) or self._dotenv.get(name)
+            if path and str(path).strip():
+                value = _read_secret_file(str(path).strip())
+                if value:
+                    return value
+        for name in self._env_names(canonical):
+            value = self._dotenv.get(name)
+            if value is not None and str(value).strip():
+                return str(value).strip()
+        return default
+
+    # Aliases kept deliberately forgiving for internal callers/tests.
+    def get_key(self, service, default=""):
+        return self.get(service, default)
+
+    def has(self, service):
+        return bool(self.get(service))
+
+    def configured(self, service):
+        return self.has(service)
+
+    def __contains__(self, service):
+        return self.has(service)
+
+    def status(self):
+        """Boolean configured/not-configured map. Never includes values."""
+        out = {}
+        for canonical in KNOWN_SERVICES:
+            out[canonical.lower()] = self.has(canonical)
+        # Friendly long-form aliases point at the same boolean.
+        out["virustotal"] = out.get("vt", False)
+        out["haveibeenpwned"] = out.get("hibp", False)
+        return out
+
+    def configured_services(self):
+        return [name for name, on in self.status().items() if on]
+
+    def _values_for_redaction(self):
+        """All distinct configured secret values (internal use only)."""
+        self._refresh_dotenv()
+        found = []
+        for canonical in KNOWN_SERVICES:
+            value = self.get(canonical)
+            if value:
+                found.append(value)
+        for source in (self._environ, self._dotenv):
+            try:
+                items = source.items()
+            except AttributeError:
+                continue
+            for name, value in items:
+                if not (str(name).startswith("STARLING_")
+                        and str(name).endswith("_KEY")):
+                    continue
+                if value is not None and str(value).strip():
+                    found.append(str(value).strip())
+            for name, value in items:
+                if str(name).startswith("STARLING_") and str(name).endswith("_KEY_FILE"):
+                    if value:
+                        secret = _read_secret_file(str(value).strip())
+                        if secret:
+                            found.append(secret)
+        seen, out = set(), []
+        for value in found:
+            if value not in seen:
+                seen.add(value)
+                out.append(value)
+        return out
+
+
+secrets = Secrets()
+SECRET = secrets  # alias; values are internal-only, never tool output
+
+
+def get_secret(service, default=""):
+    """Return the server-side key for *service* (internal callers only)."""
+    return secrets.get(service, default)
+
+
+def has_secret(service):
+    return secrets.has(service)
+
+
+def secret_status():
+    """Boolean configured/not-configured status for every integration."""
+    return secrets.status()
+
+
+_CREDENTIAL_PATTERNS = (
+    (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+"), "Bearer [REDACTED]"),
+    (re.compile(r"(?i)([?&](?:key|api[_-]?key|apikey|access[_-]?token|token)=)"
+                r"[^&\s\"',;\]\)}]+"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)\b(api[_-]?key|apikey|access[_-]?token|auth[_-]?token|"
+                r"token|x-apikey|hibp-api-key)\b(\s*[:=]\s*)\"?"
+                r"[^\s\"',;\]\)}]+"), r"\1\2[REDACTED]"),
+    (re.compile(r"(?i)\b(authorization)(\s*[:=]\s*)\"?(?:Bearer\s+)?"
+                r"[^\s\"',;\]\)}]+"), r"\1\2[REDACTED]"),
+)
+
+
+def redact_secrets(text, secret_values=None):
+    """Scrub configured secret values and credential patterns from *text*.
+
+    Every distinct configured secret value (plus its URL-encoded form) and
+    common ``api_key=`` / ``apikey=`` / ``token=`` / ``Bearer ...`` patterns
+    are replaced with ``[REDACTED]``. Safe to apply to tool output, error
+    strings and values destined for the SQLite cache.
+    """
+    out = "" if text is None else str(text)
+    if secret_values is None:
+        values = secrets._values_for_redaction()
+    elif isinstance(secret_values, Secrets):
+        values = secret_values._values_for_redaction()
+    elif isinstance(secret_values, str):
+        values = [secret_values]
+    else:
+        values = [str(v) for v in secret_values]
+    for value in sorted((v for v in values if v and len(str(v)) >= 3),
+                        key=lambda v: len(str(v)), reverse=True):
+        value = str(value)
+        out = out.replace(value, "[REDACTED]")
+        encoded = quote(value, safe="")
+        if encoded != value:
+            out = out.replace(encoded, "[REDACTED]")
+    for pattern, replacement in _CREDENTIAL_PATTERNS:
+        out = pattern.sub(replacement, out)
+    return out
+
+
+def sanitize_error_message(text):
+    """Return *text* with any credential material scrubbed (for [error])."""
+    return redact_secrets("" if text is None else str(text))
+
+
+safe_error_text = sanitize_error_message
+
+
+def sanitize_exception(exc, prefix=""):
+    """Format an exception for an ``[error]`` string without leaking keys."""
+    message = sanitize_error_message(f"{exc}")
+    return f"{prefix}{message}" if prefix else message
+
+
+class HostRateLimiter:
+    """Lightweight per-host minimum-interval guard for public endpoints.
+
+    Chained calls to rate-limited public APIs (crt.sh, DuckDuckGo, the
+    Wayback CDX API, GitHub, RIPEstat, ...) are spaced by at least
+    ``min_interval`` seconds per host. The slot is reserved under a lock and
+    the sleep happens outside it, so concurrent probes for *different* hosts
+    never block each other.
+    """
+
+    def __init__(self, min_interval=None, clock=None, sleep_func=None):
+        if min_interval is None:
+            raw_interval = os.environ.get("STARLING_MIN_INTERVAL")
+            if raw_interval is None:
+                raw_interval = os.environ.get("STARLING_RATE_INTERVAL")
+            min_interval = _env_float("STARLING_MIN_INTERVAL", 0.35) \
+                if raw_interval is not None else 0.35
+            if raw_interval is not None:
+                # _env_float above reads STARLING_MIN_INTERVAL; honour the
+                # legacy RATE_INTERVAL name when only it is set.
+                if os.environ.get("STARLING_MIN_INTERVAL") is None:
+                    min_interval = _env_float("STARLING_RATE_INTERVAL", 0.35)
+        try:
+            self.min_interval = max(0.0, float(min_interval))
+        except (TypeError, ValueError):
+            self.min_interval = 0.35
+        self._clock = clock or time.monotonic
+        self._sleep = sleep_func or time.sleep
+        self._lock = threading.Lock()
+        self._next = {}
+
+    @staticmethod
+    def _host_key(host_or_url):
+        text = str(host_or_url or "").strip()
+        if "://" in text:
+            host = urlparse(text).hostname or text
+        else:
+            host = text.split("/", 1)[0].split(":", 1)[0]
+        return host.strip().lower().strip("[]")
+
+    def wait(self, host_or_url):
+        """Block until this host's next allowed slot; return seconds waited."""
+        if self.min_interval <= 0:
+            return 0.0
+        host = self._host_key(host_or_url)
+        if not host:
+            return 0.0
+        with self._lock:
+            now = self._clock()
+            scheduled = max(now, self._next.get(host, now))
+            delay = scheduled - now
+            self._next[host] = scheduled + self.min_interval
+        if delay > 0:
+            self._sleep(delay)
+        return delay
+
+    acquire = wait
+    throttle = wait
+    __call__ = wait
+
+    def reset(self, host_or_url=None):
+        with self._lock:
+            if host_or_url is None:
+                self._next.clear()
+            else:
+                self._next.pop(self._host_key(host_or_url), None)
+
+
+def _env_float(name, default):
+    raw = os.environ.get(name)
+    try:
+        return float(raw) if raw is not None else float(default)
+    except (TypeError, ValueError):
+        return float(default)
+
+
+rate_limiter = HostRateLimiter()
+
+
+def throttle(host_or_url):
+    """Wait for the shared per-host rate-limit slot (see HostRateLimiter)."""
+    return rate_limiter.wait(host_or_url)
+
+
+def wait_for_rate_limit(host_or_url):
+    return rate_limiter.wait(host_or_url)
+
+
+rate_limit = throttle
+
+
+def reset_rate_limiter(host_or_url=None):
+    rate_limiter.reset(host_or_url)
+
 
 _CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _SCRIPT = re.compile(r"(?is)<(script|style|noscript|template)\b.*?</\1>")
@@ -94,13 +499,13 @@ def truncate(text, limit=None):
 
 
 def finalize(text, limit=None):
-    """Sanitize and truncate a tool response in one step."""
-    return truncate(clean_text(text), limit)
+    """Sanitize, redact any credential material, and truncate a response."""
+    return truncate(redact_secrets(clean_text(text)), limit)
 
 
 def error(message):
     """Format a concise, non-fatal error string suitable for an MCP tool."""
-    return truncate("[error] " + clean_text(message))
+    return truncate("[error] " + redact_secrets(clean_text(message)))
 
 
 def project_path(value, default, base_dir):
@@ -173,13 +578,13 @@ def fmt_json(value, limit=None):
         text = json.dumps(value, indent=2, ensure_ascii=False, default=str)
     except (TypeError, ValueError):
         text = str(value)
-    return truncate(clean_text(text), limit)
+    return truncate(redact_secrets(clean_text(text)), limit)
 
 
 def section(title, body=""):
     """Small helper for consistent multi-line tool output."""
-    title = clean_text(title)
-    body = clean_text(body)
+    title = redact_secrets(clean_text(title))
+    body = redact_secrets(clean_text(body))
     if not body:
         return title
     return f"{title}\n{body}"

@@ -19,6 +19,16 @@ cd "$SCRIPT_DIR"
 say() { printf '%s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
+# Optional API keys live in .env (git-ignored). Initialize it from the
+# documented template if missing; Starling also works 100% keyless.
+if [ ! -f "$SCRIPT_DIR/.env" ] && [ -f "$SCRIPT_DIR/.env.example" ]; then
+  cp "$SCRIPT_DIR/.env.example" "$SCRIPT_DIR/.env"
+  say "Created .env from .env.example (add optional API keys there; never commit it)"
+fi
+if [ -f "$SCRIPT_DIR/.env" ]; then
+  chmod 600 "$SCRIPT_DIR/.env" 2>/dev/null || true
+fi
+
 PYTHON_BIN="${PYTHON:-}"
 if [ -z "$PYTHON_BIN" ]; then
   for candidate in python3 python; do
@@ -71,13 +81,21 @@ env = {
     "STARLING_REPORT_DIR": os.path.join(project, "reports"),
 }
 
+# Optional server-side API keys. Prefer the project .env file (created by
+# install.sh, chmod 600, git-ignored); client configs that support secret
+# injection may instead use {env:VAR} / {file:path} placeholders like these.
+env_with_secrets = dict(env)
+env_with_secrets["STARLING_SHODAN_KEY"] = "{env:STARLING_SHODAN_KEY}"
+env_with_secrets["STARLING_GITHUB_KEY_FILE"] = "{file:" + os.path.join(
+    project, "secrets", "github.key") + "}"
+
 opencode = {
     "mcp": {
         "starling": {
             "type": "local",
             "command": [venv_py, server],
             "enabled": True,
-            "environment": env,
+            "environment": env_with_secrets,
             "timeout": 170000,
         }
     }
@@ -88,7 +106,7 @@ claude_desktop = {
         "starling": {
             "command": venv_py,
             "args": [server],
-            "env": env,
+            "env": env_with_secrets,
         }
     }
 }
@@ -121,5 +139,15 @@ print(f"Claude Desktop  ->  {desktop_path}")
 print("Merge \"mcpServers\" into that file, then restart Claude Desktop:")
 print("=" * 72)
 print(json.dumps(claude_desktop, indent=2))
+print()
+print("=" * 72)
+print("Optional API keys (zero-leak):")
+print("  Easiest: fill in " + os.path.join(project, ".env")
+      + " (chmod 600, git-ignored) — the server loads it server-side.")
+print('  Client injection examples shown above: "{env:STARLING_SHODAN_KEY}" '
+      'and "{file:<PROJECT_DIR>/secrets/github.key}".')
+print("  Keys are never tool arguments and are redacted from all output/cache.")
+print("  Check configuration any time with the keyless starling_status tool.")
+print("=" * 72)
 print()
 PY
