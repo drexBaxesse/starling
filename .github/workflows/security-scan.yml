@@ -1,0 +1,39 @@
+name: Security Scan
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  security-scan:
+    name: AgentAvow + static fallback
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: AgentAvow MCP security scan
+        uses: AgentAvow/AgentAvow/github-action@main
+        with:
+          fail_on: do_not_connect
+          comment_on_pr: true
+
+      # Fallback static audit: stdlib-only, runs on the bare runner python,
+      # and always produces the report artifact even if the scan above fails.
+      - name: Static fallback check (scripts/security_check.py)
+        if: always()
+        continue-on-error: true
+        run: python3 scripts/security_check.py --out-dir security-artifacts
+
+      - name: Upload static security report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-report-${{ github.sha }}
+          path: security-artifacts/
+          retention-days: 30
+          if-no-files-found: warn

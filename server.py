@@ -473,7 +473,12 @@ def _make_mcp_server():
         from mcp.server.fastmcp import FastMCP
     except ImportError:
         from mcp.server.mcpserver import MCPServer as FastMCP
-    return FastMCP(SERVER_NAME, version=SERVER_VERSION)
+    try:
+        return FastMCP(SERVER_NAME, version=SERVER_VERSION)
+    except TypeError:
+        # FastMCP v1 accepts no ``version`` keyword (MCPServer v2 does); the
+        # server name alone is enough — the reported version is cosmetic.
+        return FastMCP(SERVER_NAME)
 
 
 def serve_fastmcp():
@@ -637,9 +642,15 @@ def main(argv):
             serve_jsonrpc()
         except KeyboardInterrupt:
             pass
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 - never die secret-blind: fall back
+        sys.stderr.write(
+            f"[starling] MCP SDK transport failed ({utils.redact_secrets(str(exc))}); "
+            "using JSON-RPC stdio fallback\n")
         traceback.print_exc(file=sys.stderr)
-        return 1
+        try:
+            serve_jsonrpc()
+        except KeyboardInterrupt:
+            pass
     return 0
 
 

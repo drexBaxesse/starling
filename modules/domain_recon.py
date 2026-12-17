@@ -16,13 +16,13 @@ import utils
 try:
     import httpx
 except ImportError:  # pragma: no cover
-    httpx = None
+    httpx = None  # type: ignore[assignment]
 
 try:
     import dns.resolver
     import dns.exception
 except ImportError:  # pragma: no cover
-    dns = None
+    dns = None  # type: ignore[assignment]
 
 try:
     import whois as whois_lib
@@ -576,7 +576,9 @@ def whois_lookup(domain: str) -> str:
 
     def produce():
         record = whois_lib.whois(name, timeout=10)
-        get = lambda k: getattr(record, k, None)
+
+        def get(k):
+            return getattr(record, k, None)
         data = {
             "domain": _scalar(get("domain_name")),
             "registrar": _scalar(get("registrar")),

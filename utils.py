@@ -17,7 +17,7 @@ from urllib.parse import quote, urlparse
 try:  # optional; a regex fallback is used when BeautifulSoup is absent
     from bs4 import BeautifulSoup
 except ImportError:  # pragma: no cover
-    BeautifulSoup = None
+    BeautifulSoup = None  # type: ignore[misc, assignment]
 
 def _env_int(primary, legacy, default):
     """Read an integer setting, accepting the legacy OSINT_* name too."""

@@ -21,6 +21,10 @@ reports/
 secrets/
 *.local.json
 config.local.*
+# Security-scan outputs (CI uploads these as workflow artifacts)
+security-report.md
+security-report.json
+security-artifacts/
 *.log
 .coverage
 .coverage.*

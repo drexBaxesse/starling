@@ -17,13 +17,13 @@ import utils
 try:
     import httpx
 except ImportError:  # pragma: no cover
-    httpx = None
+    httpx = None  # type: ignore[assignment]
 
 try:
     import dns.resolver
     import dns.reversename
 except ImportError:  # pragma: no cover
-    dns = None
+    dns = None  # type: ignore[assignment]
 
 UA = "starling/0.1 (clearnet OSINT MCP; authorized research)"
 

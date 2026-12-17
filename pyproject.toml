@@ -1,0 +1,80 @@
+# Starling project and tooling configuration.
+# Runtime dependencies are mirrored in requirements.txt (all optional at
+# import time); generated runtime state (data/, reports/, .venv/) is always
+# excluded from lint, type-check and coverage.
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "starling"
+version = "0.1.0"
+description = "Atomic clearnet OSINT MCP server with a zero-leak optional API-key architecture"
+readme = "README.md"
+license = { text = "GPL-3.0-only" }
+requires-python = ">=3.10"
+dependencies = [
+    "mcp>=1.2.0,<2.0.0",
+    "httpx>=0.27.0,<1.0.0",
+    "dnspython>=2.6.0,<3.0.0",
+    "python-whois>=0.9.4,<1.0.0",
+    "beautifulsoup4>=4.12.0,<5.0.0",
+    "ddgs>=9.0.0,<10.0.0",
+]
+
+[tool.setuptools]
+py-modules = ["server", "utils", "cache", "correlation"]
+packages = ["modules"]
+
+# --------------------------------------------------------------------------- #
+# Ruff: syntax/pyflakes baseline (E4/E7/E9/F) plus formatting preferences.
+# A deliberately small rule set keeps `ruff check` focused on real defects
+# (undefined names, unused imports, syntax errors) instead of style churn.
+# --------------------------------------------------------------------------- #
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+exclude = [
+    ".venv",
+    "data",
+    "reports",
+    "__pycache__",
+    ".git",
+]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
+
+[tool.ruff.format]
+quote-style = "double"
+
+# --------------------------------------------------------------------------- #
+# mypy: gradual typing over the flat-module layout. Optional third-party
+# imports (httpx, whois, mcp v2 shim, ...) may be missing stubs.
+# --------------------------------------------------------------------------- #
+[tool.mypy]
+python_version = "3.10"
+files = ["server.py", "utils.py", "cache.py", "correlation.py", "modules", "scripts"]
+exclude = "(^|/)(\\.venv|data|reports|__pycache__)(/|$)"
+ignore_missing_imports = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+
+# --------------------------------------------------------------------------- #
+# coverage.py: measure the application, not the test harness or venv.
+# --------------------------------------------------------------------------- #
+[tool.coverage.run]
+source = ["."]
+omit = [
+    "*/.venv/*",
+    "*/tests/*",
+    "*/__pycache__/*",
+    "*/data/*",
+    "*/reports/*",
+]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = false

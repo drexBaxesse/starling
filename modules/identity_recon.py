@@ -20,12 +20,12 @@ import utils
 try:
     import httpx
 except ImportError:  # pragma: no cover
-    httpx = None
+    httpx = None  # type: ignore[assignment]
 
 try:
     import dns.resolver
 except ImportError:  # pragma: no cover
-    dns = None
+    dns = None  # type: ignore[assignment]
 
 UA = "starling/0.1 (clearnet OSINT MCP; authorized research)"
 EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]{1,64}@([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$")

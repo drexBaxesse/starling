@@ -1,9 +1,13 @@
 # ⭐ Starling
 
-![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue)
-![License: GPL-3.0](https://img.shields.io/badge/License-GPLv3-green)
+[![CI](https://github.com/drexBaxesse/starling/actions/workflows/ci.yml/badge.svg)](https://github.com/drexBaxesse/starling/actions/workflows/ci.yml)
+[![Security Scan](https://github.com/drexBaxesse/starling/actions/workflows/security-scan.yml/badge.svg)](https://github.com/drexBaxesse/starling/actions/workflows/security-scan.yml)
+![Python 3.10–3.12](https://img.shields.io/badge/Python%203.10--3.12-blue)
+![License: GPL-3.0-only](https://img.shields.io/badge/License-GPLv3-green)
 ![MCP Compatible](https://img.shields.io/badge/MCP-Compatible-8A2BE2)
 ![Keyless + Optional API Keys](https://img.shields.io/badge/Keyless%20%2B%20Optional%20API%20Keys-orange)
+
+**License:** [GPL-3.0-only](LICENSE) · **Security:** see [SECURITY.md](SECURITY.md) · **Codex CLI:** see [docs/CODEX.md](docs/CODEX.md)
 
 **Atomic clearnet OSINT for AI agents.** Starling is a dependency-light
 [Model Context Protocol](https://modelcontextprotocol.io) server that answers
@@ -19,6 +23,46 @@ tools, server-side, without ever leaking to the model.
 > Tor or `.onion` addresses. Indicators returned by an external dark-web
 > server (such as Robin) merge into the same graph through `add_entity` /
 > `link_entities` with their provenance intact.
+
+---
+
+## End-to-End Example
+
+A realistic three-turn triage (illustrative, sample output abbreviated and
+redacted — hosts are the documentation domain `example.com`):
+
+```text
+👤  Triage example.com passively. Store findings as you go.
+
+🤖  → domain_triage prompt renders; calls crt_subdomains("example.com")
+    ← crt.sh subdomains for example.com: 3 unique
+      - www.example.com
+      - mail.example.com
+      - api.example.com
+    → dns_lookup("example.com", "MX")  +  email_security("example.com")
+    ← MX example.com: 10 mail.example.com
+    ← email security for example.com
+      - SPF: present (v=spf1 include:_spf.example.net -all)
+      - DMARC: present (p=reject, rua=mailto:dmarc@example.com)
+
+🤖  → add_entity("domain", "example.com", source="crt.sh", confidence="high")
+    → add_entity("domain", "mail.example.com", source="crt.sh")
+    → link_entities("domain:example.com", "domain:mail.example.com", "has-subdomain")
+    → dns_lookup("mail.example.com", "A")          ← A […]: 203.0.113.10 (sample)
+    → ip_bgp("203.0.113.10")
+    ← BGP 203.0.113.10 — announced prefix: 203.0.113.0/24 · origin ASN: AS64500
+
+🤖  → suggest_pivots()
+    ← 1. [domain] api.example.com -> dns_lookup(...), crt_subdomains(...)
+    → whois_lookup("example.com")                  ← registrar/dates/ns (sample)
+    → generate_report("example.com triage")
+    ← Report written: …/reports/starling_20261217_120000_123.md
+```
+
+The pattern to notice: one indicator per call, findings stored
+(`add_entity`) and connected (`link_entities`) as they arrive, and the
+final dossier written per-case with provenance. Small fingerprints like
+prefix/ASN above are samples — real output comes from the live sources.
 
 ---
 
@@ -214,6 +258,51 @@ Merge into `mcpServers` of the platform config file (Linux:
 
 Restart the client after editing its configuration.
 
+### OpenAI Codex CLI
+
+Register Starling in `~/.codex/config.toml` (local stdio transport, absolute
+paths; full walkthrough including the CLI-flag variant and troubleshooting
+in [docs/CODEX.md](docs/CODEX.md)):
+
+```toml
+[mcp_servers.starling]
+command = "<PROJECT_DIR>/.venv/bin/python"
+args = ["<PROJECT_DIR>/server.py"]
+env = { STARLING_MODULES = "domain,ip,correlation" }
+startup_timeout_sec = 30
+tool_timeout_sec = 170
+```
+
+Windows interpreter: `"<PROJECT_DIR>\\.venv\\Scripts\\python.exe"`. Keep
+keys out of `config.toml` entirely — they belong in the project `.env`
+(server-side loading, next section), never in client configs, prompts, or
+tool arguments.
+
+### Generic local MCP hosts (Ollama / LM Studio / llama.cpp / vLLM / OpenWebUI)
+
+Any host that launches local stdio MCP servers can use the same shape
+(exact field names vary by host — this is the common `mcpServers` form):
+
+```json
+{
+  "mcpServers": {
+    "starling": {
+      "command": "<PROJECT_DIR>/.venv/bin/python",
+      "args": ["<PROJECT_DIR>/server.py"],
+      "env": {
+        "STARLING_MODULES": "domain,ip",
+        "STARLING_MAX_CHARS": "2000"
+      }
+    }
+  }
+}
+```
+
+Stdio transport only (no URL/port), absolute interpreter path, small module
+subset + trimmed output cap for small context windows — see
+[Local Model Ergonomics](#local-model-ergonomics). Optional keys again stay
+in `<PROJECT_DIR>/.env`, not in the host config.
+
 ## Optional API Keys & Secret Hygiene
 
 Starling is **100% functional with zero API keys**. Keys exist only to upgrade
@@ -259,7 +348,21 @@ and `*.key` are git-ignored.
 | HIBP | `STARLING_HIBP_KEY` | registers `hibp_lookup` (unregistered otherwise) |
 | SecurityTrails | `STARLING_SECURITYTRAILS_KEY` | reported by `starling_status` |
 
-Blank/absent everywhere = the free keyless path, untouched.
+Blank/absent everywhere = the free keyless path, untouched. Sample
+`starling_status` output (booleans only — values, prefixes and lengths are
+never shown):
+
+```text
+starling 0.1.0 status
+- tools registered: 29
+- keyless core/recon tools: always available (no API key required)
+- shodan (optional full-API enrichment): configured
+- virustotal (VT): not configured
+- github (higher rate limits): not configured
+- haveibeenpwned (HIBP): not configured
+- securitytrails: not configured
+- secret values are server-side only and are never returned here
+```
 
 ## Complete Tool & Prompt Catalog
 
@@ -355,6 +458,33 @@ paths resolve against the project directory, not the process CWD.
 | `STARLING_ENV_FILE` | `<PROJECT_DIR>/.env` | alternate dotenv location |
 | `STARLING_<SERVICE>_KEY[_FILE]` | — | optional API keys (see Secret Hygiene) |
 
+## Local Model Ergonomics
+
+Starling speaks standard MCP over stdio (`python server.py`), so it works
+with Ollama / LM Studio / llama.cpp / vLLM front-ends and OpenWebUI-style
+hosts that bridge to local models, as well as OpenCode/Claude/Codex. For
+small context windows, shrink the schema instead of fighting truncation:
+
+| Preset | `STARLING_MODULES` | Tools | Fits |
+|---|---|---|---|
+| Minimal | `domain,ip` | 10 | 7B-class models |
+| Triage | `domain,ip,correlation` | 17 | 7–14B models |
+| Full | *(unset)* | 29 (+2 keyed) | frontier / large-context models |
+
+Tune output alongside it: `STARLING_MAX_CHARS=1500`–`2500` (default 3500)
+keeps each tool result comfortably inside a small window. Prefer the
+built-in prompts for guided chaining — `domain_triage` and
+`ip_enrichment` give a small model the exact atomic call order, and
+`suggest_pivots` keeps it from wandering.
+
+No `mcp` SDK installed? The server automatically falls back to its
+dependency-free JSON-RPC 2.0 stdio loop, which still serves
+`initialize` / `tools/list` / `tools/call` / `prompts/list` — prove it
+with `python scripts/verify_clients.py --raw` (SDK mode is the default);
+`python server.py --list` always prints the catalog. Keys, again, are
+loaded only from the server-side `.env` / `*_KEY_FILE` — never put them
+in a local host's config, system prompt, or tool arguments.
+
 ## Interoperability Workflow
 
 Starling is the clearnet half of a multi-server setup. Run it alongside
@@ -414,6 +544,39 @@ registration, module filtering, all recon tools above (including SSRF /
 private-IP rejection and error semantics), rate-limiter spacing, graph case
 isolation, legacy-schema migration, pivot/export generation, prompts, and
 JSON-RPC framing.
+
+## Verification & Self-Audit
+
+Don't trust — verify, locally or in CI. No API keys are required for any
+of this.
+
+- **CI** (`ci.yml`, badge at top): offline unit tests on Python 3.10/3.11/
+  3.12, `ruff check`, `mypy`, and coverage (`coverage run` + `coverage
+  report` written to the Actions **step summary** of each matrix job).
+- **Security scan** (`security-scan.yml`): AgentAvow MCP scan
+  (`fail_on: do_not_connect`, comments on PRs) **plus** the stdlib fallback
+  `scripts/security_check.py`; its Markdown/JSON report uploads as a
+  workflow artifact named `security-report-<commit-sha>` on every run —
+  open the run's **Artifacts** section to inspect it.
+- **Client smoke check**: `scripts/verify_clients.py` launches `server.py`
+  over real stdio, handshakes, lists tools, and calls `starling_status` —
+  asserting booleans-only output and zero dummy-secret leakage (SDK mode;
+  `--raw` forces the JSON-RPC fallback loop).
+
+```bash
+python -m unittest discover -s tests -v     # offline suite (98 tests)
+python scripts/security_check.py            # static audit -> security-report.{md,json}
+python scripts/verify_clients.py            # stdio handshake + status (SDK)
+python scripts/verify_clients.py --raw      # …via the fallback transport
+ruff check .                                # lint (pyproject.toml config)
+mypy                                        # gradual type check
+coverage run -m unittest discover -s tests && coverage report
+git check-ignore -v .env secrets/prod.key   # must be ignored
+git ls-files | grep -E '(^|/)\.env($|\.)|(^|/)[^/]+\.key$' | grep -v '\.env\.example$' || echo "no secrets tracked"
+```
+
+See [SECURITY.md](SECURITY.md) for the threat model (including the
+DNS-rebinding TOCTOU caveat) and private reporting instructions.
 
 ## Responsible Use
 

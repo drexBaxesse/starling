@@ -368,7 +368,7 @@ def get_investigation_graph(limit: int = 200, case: str = "default") -> str:
                 entities, links = _scoped_graph(conn, case_name, limit)
         if not entities:
             return f"investigation graph is empty in case '{case_name}'; use add_entity first"
-        by_type = {}
+        by_type: dict[str, list[str]] = {}
         for eid, etype, value, source, confidence in entities:
             by_type.setdefault(etype, []).append(
                 f"  - #{eid} {value} (source={source}, confidence={confidence})"
@@ -423,7 +423,7 @@ def generate_report(title: str = "Starling Investigation", limit: int = 500,
             f"- relationships: {len(links)}",
             "",
         ]
-        by_type = {}
+        by_type: dict[str, list[str]] = {}
         for eid, etype, value, source, confidence, notes, created in entities:
             flat_value = " ".join(str(value).split())
             line = f"- **#{eid}** `{flat_value}` — source: {source}, confidence: {confidence}, seen: {created}"
@@ -532,7 +532,7 @@ def suggest_pivots(case: str = "default", limit: int = 15) -> str:
         if not entities:
             return (f"no entities in case '{case_name}'; use add_entity first, "
                     "then suggest_pivots to find the next checks")
-        linked = set()
+        linked: set[int] = set()
         for src_id, dst_id in links:
             linked.update((src_id, dst_id))
 

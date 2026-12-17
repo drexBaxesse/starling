@@ -20,7 +20,7 @@ import utils
 try:
     import httpx
 except ImportError:  # pragma: no cover
-    httpx = None
+    httpx = None  # type: ignore[assignment]
 
 UA = "Mozilla/5.0 (compatible; starling/0.1; +clearnet-osint-mcp)"
 _BLOCKED_HOSTS = {"localhost", "localhost.localdomain", "metadata.google.internal"}
@@ -298,7 +298,7 @@ def page_metadata(url: str) -> str:
         lines += [f"  - {e}" for e in data["emails"]]
     if data.get("external_links"):
         lines.append(f"- external links: {len(data['external_links'])} (sample)")
-        lines += [f"  - {l}" for l in data["external_links"][:20]]
+        lines += [f"  - {link}" for link in data["external_links"][:20]]
     return utils.finalize("\n".join(lines))
 
 
@@ -382,7 +382,7 @@ def web_search(query: str, max_results: int = 10) -> str:
             from ddgs import DDGS
         except ImportError:
             try:
-                from duckduckgo_search import DDGS  # type: ignore
+                from duckduckgo_search import DDGS
             except ImportError:
                 raise RuntimeError("ddgs is not installed; run: pip install ddgs")
         rows = []

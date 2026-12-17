@@ -33,6 +33,17 @@ function Write-Say([string]$Message) {
 $Project = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $Project
 
+# Announce the plan before executing anything. Every step is idempotent:
+# re-running reuses .venv, reinstalls the same pinned deps, and never
+# overwrites an existing .env.
+Write-Say "Plan:"
+Write-Say "  1. Create .env from .env.example ONLY if missing (then restrict its ACL)"
+Write-Say "  2. Create/reuse .venv and install requirements.txt"
+Write-Say "  3. Smoke-check: server.py --list"
+Write-Say "  4. Print MCP client configuration snippets (OpenCode / Claude Code / Claude Desktop)"
+Write-Say "No secrets leave this machine: .env stays local and git-ignored; nothing is uploaded."
+Write-Say ""
+
 # Optional API keys live in .env (git-ignored). Initialize it from the
 # documented template if missing; Starling also works 100% keyless.
 $EnvFile = Join-Path $Project ".env"
@@ -91,6 +102,7 @@ if ($LASTEXITCODE -ne 0) { throw "Smoke check failed." }
 
 Write-Say ""
 Write-Say "Starling is installed."
+Write-Say "Reminder: optional API keys belong in .env (local, ACL-restricted) — no secrets leave this machine."
 Write-Say ""
 
 # Render snippets with the venv Python so Windows backslashes and quotes are

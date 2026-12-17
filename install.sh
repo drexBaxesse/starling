@@ -19,6 +19,17 @@ cd "$SCRIPT_DIR"
 say() { printf '%s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
+# Announce the plan before executing anything. Every step is idempotent:
+# re-running reuses .venv, reinstalls the same pinned deps, and never
+# overwrites an existing .env.
+say "Plan:"
+say "  1. Create .env from .env.example ONLY if missing (then chmod 600)"
+say "  2. Create/reuse .venv and install requirements.txt"
+say "  3. Smoke-check: server.py --list"
+say "  4. Print MCP client configuration snippets (OpenCode / Claude Code / Claude Desktop)"
+say "No secrets leave this machine: .env stays local and git-ignored; nothing is uploaded."
+say ""
+
 # Optional API keys live in .env (git-ignored). Initialize it from the
 # documented template if missing; Starling also works 100% keyless.
 if [ ! -f "$SCRIPT_DIR/.env" ] && [ -f "$SCRIPT_DIR/.env.example" ]; then
@@ -62,6 +73,7 @@ say "Running smoke check (server.py --list)"
 
 say ""
 say "Starling is installed."
+say "Reminder: optional API keys belong in .env (local, chmod 600) — no secrets leave this machine."
 say ""
 
 # Generate JSON and shell snippets with Python so paths are escaped correctly

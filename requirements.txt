@@ -1,6 +1,12 @@
-mcp>=1.2.0
-httpx>=0.27.0
-dnspython>=2.6.0
-python-whois>=0.9.4
-beautifulsoup4>=4.12.0
-ddgs>=9.0.0
+# Pinned minimum compatible versions (upper bounds guard against breaking
+# major releases; every dependency stays optional at import time).
+# mcp is capped <2 on purpose: the 1.x SDK speaks the MCP 2024-11-05 /
+# 2025 protocol revisions accepted by OpenCode, Claude Code/Desktop, Codex
+# CLI and local hosts, while mcp 2.x serves only the 2026-07-28 revision
+# that legacy-handshake clients reject. server.py still handles both SDKs.
+mcp>=1.2.0,<2.0.0
+httpx>=0.27.0,<1.0.0
+dnspython>=2.6.0,<3.0.0
+python-whois>=0.9.4,<1.0.0
+beautifulsoup4>=4.12.0,<5.0.0
+ddgs>=9.0.0,<10.0.0
