@@ -578,6 +578,8 @@ git ls-files | grep -E '(^|/)\.env($|\.)|(^|/)[^/]+\.key$' | grep -v '\.env\.exa
 See [SECURITY.md](SECURITY.md) for the threat model (including the
 DNS-rebinding TOCTOU caveat) and private reporting instructions.
 
+[![Security Scan](https://github.com/drexBaxesse/starling/actions/workflows/security-scan.yml/badge.svg)](https://github.com/drexBaxesse/starling/actions/workflows/security-scan.yml)
+
 ## Responsible Use
 
 Starling is built for **authorized security research and defensive
