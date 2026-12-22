@@ -12,6 +12,7 @@ import re
 from urllib.parse import quote, urlparse
 
 import cache
+import netguard
 import utils
 
 try:
@@ -47,10 +48,12 @@ def _client(timeout=20, headers=None):
     merged = {"User-Agent": UA, "Accept": "application/json"}
     if headers:
         merged.update(headers)
-    return httpx.Client(
+    return netguard.new_client(
+        httpx,
         timeout=timeout,
         follow_redirects=True,
         headers=merged,
+        max_bytes=netguard.DEFAULT_MAX_BYTES,
     )
 
 

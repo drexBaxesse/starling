@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote
 
 import cache
+import netguard
 import utils
 
 try:
@@ -167,8 +168,8 @@ def email_gravatar(email: str) -> str:
     key = f"gravatar:{digest}"
 
     def produce():
-        with httpx.Client(timeout=15, follow_redirects=True,
-                          headers={"User-Agent": UA}) as client:
+        with netguard.new_client(httpx, timeout=15, follow_redirects=True,
+                                 headers={"User-Agent": UA}) as client:
             resp = client.get(f"https://gravatar.com/{digest}.json")
         if resp.status_code == 404:
             return {"found": False}
@@ -262,8 +263,8 @@ def username_search(username: str) -> str:
             raise RuntimeError("httpx is not installed; run: pip install httpx")
         deny = ("no such user", "nobody on reddit goes by that name",
                 "page not found", "user not found", "isn't available")
-        with httpx.Client(timeout=12, follow_redirects=True,
-                          headers={"User-Agent": UA}) as client:
+        with netguard.new_client(httpx, timeout=12, follow_redirects=True,
+                                 headers={"User-Agent": UA}) as client:
             def probe(item):
                 site, template = item
                 url = template.format(name)
@@ -354,7 +355,8 @@ def _github_client():
     if token:
         # Sent as a header, never in the URL and never as a tool argument.
         headers["Authorization"] = f"Bearer {token}"
-    return httpx.Client(timeout=20, follow_redirects=True, headers=headers)
+    return netguard.new_client(httpx, timeout=20, follow_redirects=True,
+                               headers=headers)
 
 
 def _github_get(client, url, allow_404=False):
@@ -528,7 +530,8 @@ def hibp_lookup(email: str) -> str:
         utils.throttle("https://haveibeenpwned.com/")
         headers = {"User-Agent": UA, "Accept": "application/json",
                    "hibp-api-key": hibp_key}
-        with httpx.Client(timeout=20, follow_redirects=True, headers=headers) as client:
+        with netguard.new_client(httpx, timeout=20, follow_redirects=True,
+                                 headers=headers) as client:
             resp = client.get(
                 "https://haveibeenpwned.com/api/v3/breachedaccount/"
                 + quote(addr, safe=""))

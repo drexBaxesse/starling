@@ -308,3 +308,423 @@ class NegativeEvidenceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# --------------------------------------------------------------------------- #
+# Stage 2: hardened outbound HTTP (netguard)
+# --------------------------------------------------------------------------- #
+import http.server  # noqa: E402
+import socket  # noqa: E402
+import threading  # noqa: E402
+from contextlib import contextmanager  # noqa: E402
+
+import httpcore  # noqa: E402
+import netguard  # noqa: E402
+
+
+def _addr(family, ip, port=443):
+    host = (ip, port) if family == socket.AF_INET else (ip, port, 0, 0)
+    return (family, socket.SOCK_STREAM, socket.IPPROTO_TCP, host)
+
+
+class _LocalServer:
+    """Tiny loopback HTTP server for exercising the real socket path."""
+
+    def __init__(self):
+        self.requests = []
+        self._server = None
+        self._thread = None
+
+    def __enter__(self):
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_args):
+                return
+
+            def _record(self):
+                outer.requests.append({
+                    "path": self.path,
+                    "headers": {k.lower(): v for k, v in self.headers.items()},
+                    "host": self.headers.get("Host"),
+                })
+
+            def _send(self, status, body=b"ok", headers=None):
+                self.send_response(status)
+                for key, value in (headers or {}).items():
+                    self.send_header(key, value)
+                if "Content-Length" not in (headers or {}):
+                    self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                try:
+                    self.wfile.write(body)
+                except OSError:
+                    pass
+
+            def do_GET(self):
+                self._record()
+                port = outer._server.server_address[1]
+                if self.path == "/ok":
+                    self._send(200, b"hello-pinned")
+                elif self.path.startswith("/same"):
+                    self._send(302, b"", {"Location": "/final"})
+                elif self.path.startswith("/cross"):
+                    self._send(302, b"", {
+                        "Location": f"http://127.0.0.1:{port}/final"})
+                elif self.path.startswith("/private"):
+                    self._send(302, b"", {
+                        "Location": "http://169.254.169.254/latest/meta-data"})
+                elif self.path.startswith("/cred"):
+                    self._send(302, b"", {
+                        "Location": f"http://user:pass@127.0.0.1:{port}/final"})
+                elif self.path.startswith("/loop"):
+                    self._send(302, b"", {"Location": "/loop"})
+                elif self.path.startswith("/to-evil"):
+                    self._send(302, b"", {"Location": "http://evil.test/x"})
+                elif self.path.startswith("/big-cl"):
+                    self.send_response(200)
+                    self.send_header("Content-Length", "10000000")
+                    self.end_headers()
+                elif self.path.startswith("/big-stream"):
+                    self.send_response(200)
+                    self.send_header("Content-Length", "5000")
+                    self.end_headers()
+                    try:
+                        self.wfile.write(b"A" * 5000)
+                    except OSError:
+                        pass
+                else:
+                    self._send(200, b"final:" + self.path.encode())
+
+        class QuietServer(http.server.ThreadingHTTPServer):
+            def handle_error(self, _request, _client_address):
+                return
+
+        self._server = QuietServer(("127.0.0.1", 0), Handler)
+        self._thread = threading.Thread(
+            target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._server.shutdown()
+        self._server.server_close()
+        return False
+
+    @property
+    def port(self):
+        return self._server.server_address[1]
+
+
+@contextmanager
+def _allow_loopback_only():
+    """Test-only validator shim allowing 127.0.0.1 for the local server."""
+    original = netguard.nonpublic_reason
+
+    def shim(addr):
+        if str(addr) == "127.0.0.1":
+            return ""
+        return original(addr)
+
+    netguard.nonpublic_reason = shim
+    try:
+        yield
+    finally:
+        netguard.nonpublic_reason = original
+
+
+class NetGuardTests(unittest.TestCase):
+    def _resolver(self, ip="127.0.0.1", family=socket.AF_INET):
+        calls = []
+
+        def resolve(host, port):
+            calls.append((host, port))
+            return [_addr(family, ip, port)]
+
+        resolve.calls = calls
+        return resolve
+
+    def _client(self, resolver, *, follow=True, max_bytes=100_000, max_redirects=5,
+                headers=None):
+        backend = netguard.PinnedBackend(resolver=resolver)
+        transport = netguard.PinnedTransport(backend=backend)
+        return netguard.HardenedClient(
+            transport=transport, follow_redirects=follow, timeout=2,
+            max_bytes=max_bytes, max_redirects=max_redirects, headers=headers)
+
+    def test_validate_url_rejects_private_credentials_and_bad_schemes(self):
+        for url in (
+            "http://127.0.0.1/", "http://[::1]/", "http://10.0.0.1/",
+            "http://100.64.0.1/", "http://169.254.169.254/",
+            "http://0.0.0.0/", "http://[fc00::1]/", "http://[fe80::1]/",
+            "http://[64:ff9b::7f00:1]/", "http://[::ffff:127.0.0.1]/",
+            "http://2130706433/", "http://0x7f000001/", "http://0177.0.0.1/",
+            "http://127.1/", "http://localhost/", "http://foo.internal/",
+            "http://metadata.google.internal/", "http://user:pass@example.com/",
+            "ftp://example.com/", "file:///etc/passwd", "http://example.com:99999/",
+        ):
+            with self.assertRaises(netguard.URLRejectedError, msg=url):
+                netguard.validate_url(url)
+        self.assertEqual(netguard.validate_url("https://example.com/a?b=1"),
+                         "https://example.com/a?b=1")
+
+    def test_all_resolved_addresses_validated_ipv4_ipv6_and_mixed(self):
+        connected = []
+
+        def connector(family, socktype, proto, sockaddr, *_args):
+            connected.append(sockaddr)
+            return object()
+
+        # IPv4 public accepted and pinned to that address.
+        backend = netguard.PinnedBackend(
+            resolver=lambda h, p: [_addr(socket.AF_INET, "93.184.216.34", p)],
+            connector=connector)
+        backend.connect_tcp("pinned.test", 80)
+        self.assertEqual(connected[-1], ("93.184.216.34", 80))
+
+        # IPv6 public accepted and pinned to that address.
+        backend = netguard.PinnedBackend(
+            resolver=lambda h, p: [
+                _addr(socket.AF_INET6, "2606:4700:4700::1111", p)],
+            connector=connector)
+        backend.connect_tcp("v6.test", 443)
+        self.assertEqual(connected[-1][0], "2606:4700:4700::1111")
+
+        # Mixed public + private must reject before any connection attempt.
+        before = len(connected)
+        for private in ("10.0.0.7", "127.0.0.1", "169.254.169.254", "100.64.1.1"):
+            backend = netguard.PinnedBackend(
+                resolver=lambda h, p, priv=private: [
+                    _addr(socket.AF_INET, "93.184.216.34", p),
+                    _addr(socket.AF_INET, priv, p),
+                ],
+                connector=connector)
+            with self.assertRaises(netguard.BlockedAddressError, msg=private):
+                backend.connect_tcp("mixed.test", 80)
+        backend = netguard.PinnedBackend(
+            resolver=lambda h, p: [
+                _addr(socket.AF_INET6, "2606:4700:4700::1111", p),
+                _addr(socket.AF_INET6, "fc00::1", p),
+            ], connector=connector)
+        with self.assertRaises(netguard.BlockedAddressError):
+            backend.connect_tcp("mixed6.test", 443)
+        self.assertEqual(len(connected), before)
+
+    def test_dns_rebinding_resolves_once_and_connects_to_validated_ip(self):
+        calls = []
+
+        def resolver(host, port):
+            calls.append(host)
+            if len(calls) == 1:
+                return [_addr(socket.AF_INET, "93.184.216.34", port)]
+            # A second lookup would return a private rebound address.
+            return [_addr(socket.AF_INET, "127.0.0.1", port)]
+
+        connected = []
+
+        def connector(family, socktype, proto, sockaddr, *_args):
+            connected.append(sockaddr)
+            return object()
+
+        backend = netguard.PinnedBackend(resolver=resolver, connector=connector)
+        backend.connect_tcp("rebind.test", 80)
+        self.assertEqual(calls, ["rebind.test"])
+        self.assertEqual(connected, [("93.184.216.34", 80)])
+
+    def test_connection_failures_try_only_validated_addresses_then_raise(self):
+        attempts = []
+
+        def connector(family, socktype, proto, sockaddr, *_args):
+            attempts.append(sockaddr)
+            raise ConnectionRefusedError("refused")
+
+        backend = netguard.PinnedBackend(
+            resolver=lambda h, p: [
+                _addr(socket.AF_INET, "93.184.216.34", p),
+                _addr(socket.AF_INET, "93.184.216.35", p),
+            ], connector=connector)
+        with self.assertRaises(httpcore.ConnectError):
+            backend.connect_tcp("down.test", 80)
+        self.assertEqual(attempts, [("93.184.216.34", 80), ("93.184.216.35", 80)])
+
+    def test_resolved_private_and_dns_failure_never_open_socket(self):
+        connected = []
+
+        def connector(*args):
+            connected.append(args)
+            return object()
+
+        backend = netguard.PinnedBackend(
+            resolver=lambda h, p: [_addr(socket.AF_INET, "10.1.2.3", p)],
+            connector=connector)
+        with self.assertRaises(netguard.BlockedAddressError):
+            backend.connect_tcp("internal.test", 80)
+
+        def broken(_h, _p):
+            raise socket.gaierror("temporary failure")
+
+        backend = netguard.PinnedBackend(resolver=broken, connector=connector)
+        with self.assertRaises(httpcore.ConnectError):
+            backend.connect_tcp("broken.test", 80)
+
+        backend = netguard.PinnedBackend(
+            resolver=lambda h, p: [], connector=connector)
+        with self.assertRaises(httpcore.ConnectError):
+            backend.connect_tcp("empty.test", 80)
+        self.assertEqual(connected, [])
+
+    def test_real_pinned_connection_preserves_host_header_and_ignores_proxy_env(self):
+        saved = {k: os.environ.get(k) for k in (
+            "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy")}
+        os.environ["HTTP_PROXY"] = "http://127.0.0.1:1"
+        os.environ["HTTPS_PROXY"] = "http://127.0.0.1:1"
+        os.environ["ALL_PROXY"] = "http://127.0.0.1:1"
+        try:
+            with _LocalServer() as server, _allow_loopback_only():
+                resolver = self._resolver()
+                with self._client(resolver) as client:
+                    response = client.get(f"http://pinned.test:{server.port}/ok")
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.text, "hello-pinned")
+                self.assertEqual(resolver.calls, [("pinned.test", server.port)])
+                self.assertEqual(server.requests[0]["host"], f"pinned.test:{server.port}")
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
+    def test_redirects_revalidate_and_strip_credentials_cross_origin(self):
+        with _LocalServer() as server, _allow_loopback_only():
+            base = f"http://pinned.test:{server.port}"
+            headers = {
+                "User-Agent": "starling-test", "Accept": "application/json",
+                "Authorization": "Bearer test-secret-token-value",
+                "Cookie": "session=secret-cookie",
+                "x-apikey": "secret-vt-key",
+                "hibp-api-key": "secret-hibp-key",
+                "X-Custom": "keep-me",
+            }
+            # Same-origin redirect keeps credentials.
+            with self._client(self._resolver(), headers=headers) as client:
+                response = client.get(base + "/same")
+            self.assertEqual(response.status_code, 200)
+            final_same = [r for r in server.requests if r["path"] == "/final"][-1]
+            self.assertEqual(final_same["headers"]["authorization"],
+                             "Bearer test-secret-token-value")
+            self.assertEqual(final_same["headers"]["x-apikey"], "secret-vt-key")
+            self.assertEqual(final_same["headers"]["x-custom"], "keep-me")
+
+            # Cross-origin redirect strips every credential header.
+            server.requests.clear()
+            with self._client(self._resolver(), headers=headers) as client:
+                response = client.get(base + "/cross")
+            self.assertEqual(response.status_code, 200)
+            final_cross = [r for r in server.requests if r["path"] == "/final"][-1]
+            for name in ("authorization", "cookie", "x-apikey", "hibp-api-key"):
+                self.assertNotIn(name, final_cross["headers"])
+            self.assertEqual(final_cross["headers"]["x-custom"], "keep-me")
+            self.assertEqual(final_cross["headers"]["user-agent"], "starling-test")
+
+            # Redirects to metadata/loopback-like literals are refused.
+            with self._client(self._resolver()) as client:
+                with self.assertRaises(netguard.URLRejectedError):
+                    client.get(base + "/private")
+                with self.assertRaises(netguard.URLRejectedError):
+                    client.get(base + "/cred")
+                with self.assertRaises(netguard.NetGuardError):
+                    client.get(base + "/loop")
+
+            # A redirect hostname resolving to a private address is refused.
+            def redirect_private_resolver(host, port):
+                if host == "evil.test":
+                    return [_addr(socket.AF_INET, "10.9.8.7", port)]
+                return [_addr(socket.AF_INET, "127.0.0.1", port)]
+
+            with self._client(redirect_private_resolver) as client:
+                with self.assertRaises(netguard.URLRejectedError):
+                    client.get(base + "/to-evil")
+
+    def test_streaming_and_content_length_caps(self):
+        with _LocalServer() as server, _allow_loopback_only():
+            base = f"http://pinned.test:{server.port}"
+            with self._client(self._resolver(), max_bytes=1000) as client:
+                with self.assertRaises(netguard.ResponseTooLarge):
+                    client.get(base + "/big-cl")
+                with self.assertRaises(netguard.ResponseTooLarge):
+                    client.get(base + "/big-stream")
+                # Streaming callers that stop at the cap (web fetch) get exactly cap bytes.
+                collected = bytearray()
+                with client.stream("GET", base + "/big-stream") as response:
+                    for chunk in response.iter_bytes():
+                        collected.extend(chunk)
+                        if len(collected) >= 1000:
+                            break
+                self.assertEqual(len(collected), 1000)
+                # A caller that keeps consuming sees a loud failure.
+                with client.stream("GET", base + "/big-stream") as response:
+                    with self.assertRaises(netguard.ResponseTooLarge):
+                        for _chunk in response.iter_bytes():
+                            pass
+
+    def test_provider_clients_default_to_hardened_client(self):
+        with domain_recon._client(timeout=1) as client:
+            self.assertIsInstance(client, netguard.HardenedClient)
+        with ip_intel._client(timeout=1) as client:
+            self.assertIsInstance(client, netguard.HardenedClient)
+        with web_osint._client(timeout=1) as client:
+            self.assertIsInstance(client, netguard.HardenedClient)
+        with identity_recon._github_client() as client:
+            self.assertIsInstance(client, netguard.HardenedClient)
+
+    def test_tls_uses_original_hostname_as_sni_and_host_header(self):
+        captured = {}
+
+        class FakeStream:
+            def __init__(self):
+                self._response = (
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
+                    b"Connection: close\r\n\r\nok")
+                self._pos = 0
+
+            def write(self, buffer, timeout=None):
+                if buffer:
+                    captured.setdefault("writes", []).append(bytes(buffer))
+                return len(buffer)
+
+            def read(self, max_bytes, timeout=None):
+                if self._pos >= len(self._response):
+                    return b""
+                chunk = self._response[self._pos:self._pos + max_bytes]
+                self._pos += len(chunk)
+                return chunk
+
+            def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+                captured["sni"] = server_hostname
+                return self
+
+            def get_extra_info(self, info):
+                return None
+
+            def close(self):
+                return None
+
+        def connector(family, socktype, proto, sockaddr, *_args):
+            captured["connected"] = sockaddr
+            return FakeStream()
+
+        backend = netguard.PinnedBackend(
+            resolver=lambda h, p: [_addr(socket.AF_INET, "93.184.216.34", p)],
+            connector=connector)
+        transport = netguard.PinnedTransport(backend=backend)
+        with netguard.HardenedClient(transport=transport, follow_redirects=True) as client:
+            response = client.get("https://pinned.test/check")
+        self.assertEqual(response.text, "ok")
+        self.assertEqual(captured["sni"], "pinned.test")
+        self.assertEqual(captured["connected"], ("93.184.216.34", 443))
+        request_bytes = b"".join(captured.get("writes", []))
+        self.assertIn(b"host: pinned.test", request_bytes.lower())

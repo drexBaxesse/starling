@@ -11,6 +11,7 @@ import re
 from urllib.parse import quote
 
 import cache
+import netguard
 import utils
 
 try:
@@ -46,10 +47,12 @@ def _domain(value):
 
 
 def _client(timeout=20):
-    return httpx.Client(
+    return netguard.new_client(
+        httpx,
         timeout=timeout,
         follow_redirects=True,
         headers={"User-Agent": UA, "Accept": "application/json,text/plain,*/*"},
+        max_bytes=8_000_000,
     )
 
 

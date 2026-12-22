@@ -15,6 +15,7 @@ import socket
 from urllib.parse import quote, urljoin, urlparse
 
 import cache
+import netguard
 import utils
 
 try:
@@ -90,11 +91,13 @@ def _url(value):
     return text
 
 
-def _client(timeout=20):
-    return httpx.Client(
+def _client(timeout=20, max_bytes=400_000):
+    return netguard.new_client(
+        httpx,
         timeout=timeout,
         follow_redirects=False,
         headers={"User-Agent": UA, "Accept": "text/html,application/xhtml+xml,*/*"},
+        max_bytes=max_bytes,
     )
 
 
@@ -126,7 +129,7 @@ def _fetch(url, max_bytes=400_000, max_redirects=5):
     current = url
     history = []
     for _ in range(max_redirects + 1):
-        with _client() as client:
+        with _client(max_bytes=max_bytes) as client:
             with client.stream("GET", current) as resp:
                 raw = bytearray()
                 for chunk in resp.iter_bytes():
@@ -390,7 +393,12 @@ def web_search(query: str, max_results: int = 10) -> str:
             except ImportError:
                 raise RuntimeError("ddgs is not installed; run: pip install ddgs")
         rows = []
-        with DDGS() as ddgs:
+        try:
+            # Bound the third-party ddgs/primp client's own request timeout.
+            ddgs_context = DDGS(timeout=10, verify=True)
+        except TypeError:  # test doubles or older compatible ddgs signatures
+            ddgs_context = DDGS()
+        with ddgs_context as ddgs:
             for item in ddgs.text(text, max_results=limit):
                 href = item.get("href") or item.get("url") or ""
                 if href.startswith("/"):
@@ -459,9 +467,10 @@ def wayback_urls(domain: str, limit: int = 50) -> str:
                f"?url={quote(name, safe='')}&output=json"
                "&fl=timestamp,original,statuscode&collapse=urlkey"
                f"&limit={cap}")
-        with httpx.Client(timeout=30, follow_redirects=True,
-                          headers={"User-Agent": UA,
-                                   "Accept": "application/json"}) as client:
+        with netguard.new_client(
+                httpx, timeout=30, follow_redirects=True,
+                headers={"User-Agent": UA, "Accept": "application/json"},
+                max_bytes=4_000_000) as client:
             resp = client.get(url)
         if resp.status_code == 429:
             raise RuntimeError("Wayback CDX rate limited (HTTP 429); retry later")

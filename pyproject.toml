@@ -24,7 +24,7 @@ dependencies = [
 ]
 
 [tool.setuptools]
-py-modules = ["server", "utils", "cache", "correlation", "evidence"]
+py-modules = ["server", "utils", "cache", "correlation", "evidence", "netguard"]
 packages = ["modules"]
 
 # --------------------------------------------------------------------------- #
@@ -55,7 +55,7 @@ quote-style = "double"
 # --------------------------------------------------------------------------- #
 [tool.mypy]
 python_version = "3.10"
-files = ["server.py", "utils.py", "cache.py", "correlation.py", "evidence.py", "modules", "scripts"]
+files = ["server.py", "utils.py", "cache.py", "correlation.py", "evidence.py", "netguard.py", "modules", "scripts"]
 exclude = "(^|/)(\\.venv|data|reports|__pycache__)(/|$)"
 ignore_missing_imports = true
 warn_redundant_casts = true
