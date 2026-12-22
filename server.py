@@ -295,6 +295,149 @@ def build_tools(modules=None, secrets_obj=None):
 TOOLS = build_tools()
 
 
+class ToolResult:
+    """Normalized tool/prompt dispatch result shared by every transport."""
+
+    __slots__ = ("text", "is_error", "structured")
+
+    def __init__(self, text, is_error=False, structured=None):
+        self.text = str(text)
+        self.is_error = bool(is_error)
+        self.structured = structured
+
+
+def _mcp_result_payload(result):
+    payload = {
+        "content": [{"type": "text", "text": result.text}],
+        "isError": bool(result.is_error),
+    }
+    if result.structured is not None:
+        payload["structuredContent"] = result.structured
+    return payload
+
+
+def _validate_arguments(func, arguments, schema=None):
+    """Validate *arguments* against the same schema advertised by tools/list."""
+    if arguments is None:
+        arguments = {}
+    if not isinstance(arguments, dict):
+        return None, "expected an object"
+    schema = schema or _schema_for(func)
+    props = schema.get("properties") or {}
+    required = schema.get("required") or []
+    for name in required:
+        if name not in arguments:
+            return None, f"missing required argument: {name}"
+    unknown = [key for key in arguments if key not in props]
+    if unknown:
+        # Never echo an unexpected key: it may itself contain secret material.
+        return None, f"unexpected argument(s): {len(unknown)}"
+    for key, value in arguments.items():
+        expected = (props.get(key) or {}).get("type", "string")
+        if expected == "string" and not isinstance(value, str):
+            return None, f"argument {key} must be a string"
+        if expected == "integer" and (
+                isinstance(value, bool) or not isinstance(value, int)):
+            return None, f"argument {key} must be an integer"
+        if expected == "boolean" and not isinstance(value, bool):
+            return None, f"argument {key} must be a boolean"
+    return dict(arguments), None
+
+
+def _safe_argument_keys(arguments, schema):
+    props = schema.get("properties") or {}
+    keys = sorted(str(key) for key in arguments if key in props)
+    return keys[:32]
+
+
+def _audit_dispatch(action, name, arguments, schema, outcome, transport,
+                    detail=None):
+    payload = {"transport": transport}
+    if isinstance(arguments, dict):
+        payload["argument_keys"] = _safe_argument_keys(arguments, schema)
+    if detail:
+        payload.update(detail)
+    try:
+        correlation.audit_event(
+            action, tool_name=name, target_type=action.split(".", 1)[0],
+            target_id=name, outcome=outcome, detail=payload,
+        )
+    except Exception:  # noqa: BLE001 - audit must never break dispatch
+        pass
+
+
+def dispatch_tool(name, arguments, transport="call"):
+    """Validate, execute and audit one registered tool call.
+
+    Every transport (official MCP SDK, raw JSON-RPC fallback, direct Python
+    callers) goes through this function so validation, redaction, error
+    conversion and audit records cannot diverge.
+    """
+    safe_name = str(name or "")
+    entry = next((item for item in TOOLS if item[0] == safe_name), None)
+    if entry is None:
+        text = utils.error(f"unknown tool: {safe_name}")
+        # Never persist an unregistered caller-supplied name: it may itself
+        # be arbitrary secret material outside the redaction patterns.
+        _audit_dispatch("tool.call", "<unknown>", arguments,
+                        {"properties": {}}, "error", transport,
+                        {"reason": "unknown_tool"})
+        return ToolResult(text, True)
+    _, func, _ = entry
+    schema = _schema_for(func)
+    checked, problem = _validate_arguments(func, arguments, schema)
+    if problem:
+        text = utils.error(f"bad arguments for {safe_name}: {problem}")
+        _audit_dispatch("tool.call", safe_name, arguments, schema, "error",
+                        transport, {"reason": "validation_error"})
+        return ToolResult(text, True)
+    try:
+        result = func(**checked)
+    except Exception as exc:  # noqa: BLE001 - last-resort guard
+        text = utils.error(f"{safe_name} failed: {exc}")
+        _audit_dispatch("tool.call", safe_name, checked, schema, "error",
+                        transport, {"error_type": type(exc).__name__})
+        return ToolResult(text, True)
+    text = utils.redact_secrets(str(result))
+    is_error = text.startswith("[error]")
+    _audit_dispatch("tool.call", safe_name, checked, schema,
+                    "error" if is_error else "success", transport,
+                    {"reason": "reported_error"} if is_error else None)
+    return ToolResult(text, is_error, getattr(result, "structured", None))
+
+
+def dispatch_prompt(name, arguments, transport="call"):
+    """Validate, render and audit one registered prompt."""
+    safe_name = str(name or "")
+    entry = next((item for item in PROMPTS if item[0] == safe_name), None)
+    if entry is None:
+        text = utils.error(f"unknown prompt: {safe_name}")
+        _audit_dispatch("prompt.get", "<unknown>", arguments,
+                        {"properties": {}}, "error", transport,
+                        {"reason": "unknown_prompt"})
+        return ToolResult(text, True)
+    _, func, _ = entry
+    schema = _schema_for(func)
+    checked, problem = _validate_arguments(func, arguments, schema)
+    if problem:
+        text = utils.error(f"bad arguments for prompt {safe_name}: {problem}")
+        _audit_dispatch("prompt.get", safe_name, arguments, schema, "error",
+                        transport, {"reason": "validation_error"})
+        return ToolResult(text, True)
+    try:
+        text = utils.redact_secrets(str(func(**checked)))
+    except Exception as exc:  # noqa: BLE001 - last-resort guard
+        text = utils.error(f"prompt {safe_name} failed: {exc}")
+        _audit_dispatch("prompt.get", safe_name, checked, schema, "error",
+                        transport, {"error_type": type(exc).__name__})
+        return ToolResult(text, True)
+    is_error = text.startswith("[error]")
+    _audit_dispatch("prompt.get", safe_name, checked, schema,
+                    "error" if is_error else "success", transport,
+                    {"reason": "reported_error"} if is_error else None)
+    return ToolResult(text, is_error)
+
+
 def domain_triage(domain: str = "") -> str:
     """Workflow prompt: passive triage of one domain, end to end."""
     target = str(domain or "").strip() or "<ask the user for the domain>"
@@ -394,40 +537,12 @@ def prompt_catalog():
 
 def run_prompt(name, arguments):
     """Render a registered prompt by name, converting errors to [error] text."""
-    for prompt_name, func, _ in PROMPTS:
-        if prompt_name != name:
-            continue
-        args = arguments or {}
-        if not isinstance(args, dict):
-            return f"[error] bad arguments for prompt {name}: expected an object"
-        try:
-            inspect.signature(func).bind(**args)
-        except TypeError as exc:
-            return f"[error] bad arguments for prompt {name}: {exc}"
-        try:
-            return utils.redact_secrets(str(func(**args)))
-        except Exception as exc:  # noqa: BLE001 - last-resort guard
-            return f"[error] prompt {name} failed: {utils.redact_secrets(str(exc))}"
-    return f"[error] unknown prompt: {name}"
+    return dispatch_prompt(name, arguments, transport="python").text
 
 
 def run_tool(name, arguments):
     """Dispatch a tool by name, converting exceptions into readable errors."""
-    for tool_name, func, _ in TOOLS:
-        if tool_name != name:
-            continue
-        args = arguments or {}
-        if not isinstance(args, dict):
-            return f"[error] bad arguments for {name}: expected an object"
-        try:
-            inspect.signature(func).bind(**args)
-        except TypeError as exc:
-            return f"[error] bad arguments for {name}: {exc}"
-        try:
-            return utils.redact_secrets(str(func(**args)))
-        except Exception as exc:  # noqa: BLE001 - last-resort guard
-            return f"[error] {name} failed: {utils.redact_secrets(str(exc))}"
-    return f"[error] unknown tool: {name}"
+    return dispatch_tool(name, arguments, transport="python").text
 
 
 def _schema_for(func):
@@ -481,23 +596,132 @@ def _make_mcp_server():
         return FastMCP(SERVER_NAME)
 
 
-def serve_fastmcp():
-    mcp = _make_mcp_server()
+class _SdkToolMetadata:
+    """Bridge FastMCP's tool runner to Starling's unified dispatcher.
 
-    # Register the module functions directly so the SDK can infer each tool's
-    # parameter schema from its signature. All modules return sanitized strings
-    # and convert their own failures into "[error] ..." text.
+    Argument validation and schema generation deliberately live in server.py
+    (``_schema_for`` / ``_validate_arguments``), not in a second Pydantic
+    validation layer, so SDK and raw JSON-RPC clients see identical behavior.
+    """
+
+    output_schema = None
+
+    async def call_fn_with_arg_validation(self, fn, fn_is_async, arguments,
+                                          arguments_to_pass_directly=None):
+        return fn(arguments or {})
+
+    def convert_result(self, result):
+        from mcp.types import CallToolResult, TextContent
+
+        kwargs = {
+            "content": [TextContent(type="text", text=result.text)],
+            "isError": bool(result.is_error),
+        }
+        if result.structured is not None:
+            kwargs["structuredContent"] = result.structured
+        return CallToolResult(**kwargs)
+
+
+def _sdk_tool_result(result):
+    return _SdkToolMetadata().convert_result(result)
+
+
+def _sdk_tool_wrapper(name):
+    def wrapper(arguments):
+        return dispatch_tool(name, arguments, transport="sdk")
+
+    wrapper.__name__ = f"dispatch_{name}"
+    return wrapper
+
+
+def _sdk_prompt_wrapper(name):
+    def wrapper(**kwargs):
+        return dispatch_prompt(name, kwargs, transport="sdk").text
+
+    wrapper.__name__ = f"prompt_{name}"
+    return wrapper
+
+
+def _register_sdk_tools(mcp):
+    manager = getattr(mcp, "_tool_manager", None)
+    if manager is not None and hasattr(manager, "add_tool"):
+        for name, func, desc in TOOLS:
+            tool = manager.add_tool(
+                _sdk_tool_wrapper(name), name=name, description=desc)
+            if tool is not None:
+                tool.parameters = _schema_for(func)
+                tool.fn_metadata = _SdkToolMetadata()
+        if manager.get_tool is not None:
+            original_call = manager.call_tool
+
+            async def unified_call_tool(name, arguments, context=None,
+                                        convert_result=False):
+                if manager.get_tool(name) is None:
+                    return _sdk_tool_result(
+                        dispatch_tool(name, arguments, transport="sdk"))
+                return await original_call(
+                    name, arguments, context=context,
+                    convert_result=convert_result)
+
+            manager.call_tool = unified_call_tool
+        return
+    # Compatibility fallback for an older MCP SDK without ToolManager internals.
     for name, func, desc in TOOLS:
-        mcp.tool(name=name, description=desc)(func)
+        def fallback(**kwargs):
+            return dispatch_tool(name, kwargs, transport="sdk").text
+        try:
+            fallback.__signature__ = inspect.signature(func)
+        except (TypeError, ValueError):
+            pass
+        mcp.tool(name=name, description=desc)(fallback)
 
+
+def _register_sdk_prompts(mcp):
+    manager = getattr(mcp, "_prompt_manager", None)
+    if manager is not None and hasattr(manager, "add_prompt"):
+        try:
+            from mcp.server.fastmcp.prompts.base import Prompt
+            from mcp.types import PromptArgument
+        except ImportError:
+            Prompt = None
+            PromptArgument = None
+        catalog = {entry["name"]: entry for entry in prompt_catalog()}
+        for name, func, desc in PROMPTS:
+            try:
+                prompt = Prompt.from_function(
+                    _sdk_prompt_wrapper(name), name=name, description=desc)
+                prompt.arguments = [
+                    PromptArgument(
+                        name=arg["name"], description=arg["description"],
+                        required=bool(arg["required"]))
+                    for arg in catalog.get(name, {}).get("arguments", [])
+                ]
+                manager.add_prompt(prompt)
+                continue
+            except Exception:  # noqa: BLE001 - try the public decorator next
+                pass
+            try:
+                mcp.prompt(name=name, description=desc)(
+                    _sdk_prompt_wrapper(name))
+            except Exception as exc:  # noqa: BLE001 - older SDKs may lack prompts
+                sys.stderr.write(
+                    f"[starling] prompt {name} not registered: "
+                    f"{utils.redact_secrets(str(exc))}\n")
+        return
     for name, func, desc in PROMPTS:
         try:
-            mcp.prompt(name=name, description=desc)(func)
+            mcp.prompt(name=name, description=desc)(
+                _sdk_prompt_wrapper(name))
         except Exception as exc:  # noqa: BLE001 - older SDKs may lack prompts
             sys.stderr.write(
                 f"[starling] prompt {name} not registered: "
                 f"{utils.redact_secrets(str(exc))}\n")
 
+
+def serve_fastmcp():
+    mcp = _make_mcp_server()
+    _register_sdk_tools(mcp)
+    _register_sdk_prompts(mcp)
     mcp.run()
 
 
@@ -551,41 +775,37 @@ def serve_jsonrpc(stdin=sys.stdin, stdout=sys.stdout):
             send({"jsonrpc": "2.0", "id": req_id, "result": {"tools": tool_catalog()}})
         elif method == "tools/call":
             name = params.get("name", "")
-            args = params.get("arguments") or {}
-            try:
-                text = run_tool(name, args)
-                is_error = str(text).startswith("[error]")
-            except Exception as exc:  # noqa: BLE001
-                text = f"[error] {utils.redact_secrets(str(exc))}"
-                is_error = True
+            args = params.get("arguments")
+            result = dispatch_tool(name, args, transport="jsonrpc")
             if is_notification:  # side effects only; no response per JSON-RPC
                 continue
-            send({"jsonrpc": "2.0", "id": req_id, "result": {
-                "content": [{"type": "text", "text": str(text)}],
-                "isError": bool(is_error),
-            }})
+            send({"jsonrpc": "2.0", "id": req_id,
+                  "result": _mcp_result_payload(result)})
         elif method == "prompts/list":
             if is_notification:
                 continue
             send({"jsonrpc": "2.0", "id": req_id, "result": {"prompts": prompt_catalog()}})
         elif method == "prompts/get":
             prompt_name = params.get("name", "")
-            prompt_args = params.get("arguments") or {}
+            prompt_args = params.get("arguments")
             descriptions = {name: desc for name, _, desc in PROMPTS}
+            result = dispatch_prompt(
+                prompt_name, prompt_args, transport="jsonrpc")
             if prompt_name not in descriptions:
                 if is_notification:
                     continue
                 send({"jsonrpc": "2.0", "id": req_id,
                       "error": {"code": -32602,
-                                "message": f"unknown prompt: {prompt_name}"}})
+                                "message": utils.redact_secrets(
+                                    f"unknown prompt: {prompt_name}")}})
                 continue
-            text = run_prompt(prompt_name, prompt_args)
             if is_notification:
                 continue
             send({"jsonrpc": "2.0", "id": req_id, "result": {
                 "description": descriptions[prompt_name],
                 "messages": [{"role": "user",
-                              "content": {"type": "text", "text": str(text)}}],
+                              "content": {"type": "text",
+                                          "text": result.text}}],
             }})
         elif method in ("shutdown", "exit"):
             if is_notification:
@@ -596,7 +816,9 @@ def serve_jsonrpc(stdin=sys.stdin, stdout=sys.stdout):
             if is_notification:
                 continue
             send({"jsonrpc": "2.0", "id": req_id,
-                  "error": {"code": -32601, "message": f"method not found: {method}"}})
+                  "error": {"code": -32601,
+                            "message": utils.redact_secrets(
+                                f"method not found: {method}")}})
 
 
 def main(argv):

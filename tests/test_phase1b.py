@@ -728,3 +728,241 @@ class NetGuardTests(unittest.TestCase):
         self.assertEqual(captured["connected"], ("93.184.216.34", 443))
         request_bytes = b"".join(captured.get("writes", []))
         self.assertIn(b"host: pinned.test", request_bytes.lower())
+
+
+# --------------------------------------------------------------------------- #
+# Stage 3: unified MCP dispatch and sanitized audit logging
+# --------------------------------------------------------------------------- #
+DISPATCH_SECRET = "dispatch-dummy-secret-7841"
+
+
+def _dispatch_probe(note: str = "") -> str:
+    return f"probe output token={note} literal {DISPATCH_SECRET}"
+
+
+def _dispatch_broken(note: str = "") -> str:
+    raise RuntimeError(f"probe failed key={note} {DISPATCH_SECRET}")
+
+
+def _dispatch_prompt(note: str = "") -> str:
+    return f"prompt output {note} literal {DISPATCH_SECRET}"
+
+
+class DispatchAuditTests(unittest.TestCase):
+    def setUp(self):
+        import asyncio  # noqa: F401 - imported for clarity/use below
+        import correlation
+        import server
+
+        self.server = server
+        self.correlation = correlation
+        self.tmp = tempfile.mkdtemp(prefix="starling-p1b-dispatch-")
+        self._old_db = correlation.DB_PATH
+        correlation.DB_PATH = os.path.join(self.tmp, "entities.db")
+        self.addCleanup(self._restore_db)
+        self._saved_env = {
+            key: os.environ.get(key) for key in (
+                "STARLING_SHODAN_KEY", "STARLING_VT_KEY",
+                "STARLING_HIBP_KEY", "STARLING_GITHUB_KEY",
+                "STARLING_SECURITYTRAILS_KEY")
+        }
+        self.addCleanup(self._restore_env)
+        for key in self._saved_env:
+            os.environ.pop(key, None)
+        os.environ["STARLING_SHODAN_KEY"] = DISPATCH_SECRET
+        self.server.TOOLS.append(("dispatch_probe", _dispatch_probe, "test probe"))
+        self.server.TOOLS.append(("dispatch_broken", _dispatch_broken, "test error probe"))
+        self.server.PROMPTS.append(("dispatch_prompt", _dispatch_prompt, "test prompt"))
+        self.addCleanup(self._remove_temp_catalog_entries)
+
+    def _restore_db(self):
+        self.correlation.DB_PATH = self._old_db
+
+    def _restore_env(self):
+        for key, value in self._saved_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+    def _remove_temp_catalog_entries(self):
+        self.server.TOOLS[:] = [
+            entry for entry in self.server.TOOLS
+            if entry[0] not in ("dispatch_probe", "dispatch_broken")]
+        self.server.PROMPTS[:] = [
+            entry for entry in self.server.PROMPTS
+            if entry[0] != "dispatch_prompt"]
+
+    def _raw_call(self, name, arguments):
+        request = {
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        }
+        out = __import__("io").StringIO()
+        self.server.serve_jsonrpc(
+            stdin=__import__("io").StringIO(json.dumps(request) + "\n"),
+            stdout=out)
+        return json.loads(out.getvalue().splitlines()[0])["result"]
+
+    def _raw_prompt(self, name, arguments):
+        request = {
+            "jsonrpc": "2.0", "id": 1, "method": "prompts/get",
+            "params": {"name": name, "arguments": arguments},
+        }
+        out = __import__("io").StringIO()
+        self.server.serve_jsonrpc(
+            stdin=__import__("io").StringIO(json.dumps(request) + "\n"),
+            stdout=out)
+        return json.loads(out.getvalue().splitlines()[0])
+
+    def _sdk(self, register_prompts=False):
+        mcp = self.server._make_mcp_server()
+        self.server._register_sdk_tools(mcp)
+        if register_prompts:
+            self.server._register_sdk_prompts(mcp)
+        return mcp
+
+    def _sdk_tool(self, name, arguments):
+        import asyncio
+        result = asyncio.run(self._sdk().call_tool(name, arguments))
+        text = "".join(
+            getattr(block, "text", "") or "" for block in (result.content or []))
+        return {"result": result, "text": text, "isError": bool(result.isError)}
+
+    def _audit_rows(self, action=None):
+        conn = self.correlation._connect()
+        try:
+            rows = conn.execute(
+                "SELECT action, tool_name, target_type, target_id, outcome, "
+                "detail_json FROM audit_log ORDER BY rowid").fetchall()
+        finally:
+            conn.close()
+        if action is not None:
+            rows = [row for row in rows if row[0] == action]
+        return rows
+
+    def test_sdk_and_raw_jsonrpc_dispatch_validation_and_redaction_match(self):
+        mcp = self._sdk()
+        import asyncio
+        sdk_tools = asyncio.run(mcp.list_tools())
+        catalog = {tool["name"]: tool["inputSchema"]
+                   for tool in self.server.tool_catalog()}
+        self.assertEqual(
+            {tool.name: tool.inputSchema for tool in sdk_tools}, catalog)
+
+        cases = [
+            ("dispatch_probe", {"note": DISPATCH_SECRET}, False),
+            ("dispatch_broken", {"note": DISPATCH_SECRET}, True),
+            ("dns_lookup", {}, True),
+            ("dns_lookup", {"domain": 123}, True),
+            ("dns_lookup", {"domain": "example.com", "api_key": DISPATCH_SECRET}, True),
+            (f"unknown_{DISPATCH_SECRET}", {"note": DISPATCH_SECRET}, True),
+        ]
+        for name, arguments, expect_error in cases:
+            with self.subTest(tool=name, arguments=arguments):
+                raw = self._raw_call(name, arguments)
+                sdk = self._sdk_tool(name, arguments)
+                raw_text = raw["content"][0]["text"]
+                self.assertEqual(bool(raw["isError"]), expect_error)
+                self.assertEqual(sdk["isError"], expect_error)
+                self.assertEqual(sdk["text"], raw_text)
+                self.assertNotIn(DISPATCH_SECRET, raw_text)
+                self.assertNotIn(DISPATCH_SECRET, json.dumps(raw, default=str))
+                if name == "dispatch_probe":
+                    self.assertIn("[REDACTED]", raw_text)
+                elif name == "dns_lookup" and arguments.get("domain") == 123:
+                    self.assertIn("must be a string", raw_text)
+                elif name == "dns_lookup" and arguments.get("api_key"):
+                    self.assertIn("bad arguments", raw_text)
+                    self.assertIn("unexpected argument", raw_text)
+                elif name == "dispatch_broken":
+                    self.assertIn("failed", raw_text)
+                elif name.startswith("unknown_"):
+                    self.assertIn("unknown tool", raw_text)
+
+        rows = self._audit_rows("tool.call")
+        self.assertEqual(len(rows), len(cases) * 2)
+        blob = "\n".join(" ".join(str(cell) for cell in row) for row in rows)
+        self.assertNotIn(DISPATCH_SECRET, blob)
+        for action, tool_name, target_type, target_id, outcome, detail_json in rows:
+            self.assertEqual(action, "tool.call")
+            self.assertEqual(target_type, "tool")
+            detail = json.loads(detail_json)
+            self.assertIn(detail["transport"], ("sdk", "jsonrpc"))
+            self.assertIn(outcome, ("success", "error"))
+            self.assertNotIn("note", detail)  # values are never logged
+            if tool_name == "<unknown>":
+                self.assertEqual(target_id, "<unknown>")
+            else:
+                self.assertIn(tool_name, (
+                    "dispatch_probe", "dispatch_broken", "dns_lookup"))
+        self.assertEqual(
+            {json.loads(row[5])["transport"] for row in rows},
+            {"sdk", "jsonrpc"})
+        self.assertEqual({row[4] for row in rows}, {"success", "error"})
+
+    def test_prompt_dispatch_redacts_and_matches_across_transports(self):
+        import asyncio
+        mcp = self._sdk(register_prompts=True)
+        raw_ok = self._raw_prompt("dispatch_prompt", {"note": DISPATCH_SECRET})
+        sdk_ok = asyncio.run(mcp.get_prompt(
+            "dispatch_prompt", {"note": DISPATCH_SECRET}))
+        raw_text = raw_ok["result"]["messages"][0]["content"]["text"]
+        sdk_text = sdk_ok.messages[0].content.text
+        self.assertEqual(raw_text, sdk_text)
+        self.assertIn("[REDACTED]", raw_text)
+        self.assertNotIn(DISPATCH_SECRET, raw_text)
+
+        raw_bad = self._raw_prompt("dispatch_prompt", {"note": 123})
+        sdk_bad = asyncio.run(mcp.get_prompt("dispatch_prompt", {"note": 123}))
+        bad_raw_text = raw_bad["result"]["messages"][0]["content"]["text"]
+        bad_sdk_text = sdk_bad.messages[0].content.text
+        self.assertEqual(bad_raw_text, bad_sdk_text)
+        self.assertIn("bad arguments", bad_raw_text)
+        self.assertNotIn(DISPATCH_SECRET, bad_raw_text)
+
+        unknown = self._raw_prompt(f"unknown_{DISPATCH_SECRET}", {})
+        self.assertEqual(unknown["error"]["code"], -32602)
+        self.assertNotIn(DISPATCH_SECRET, json.dumps(unknown))
+
+        rows = self._audit_rows("prompt.get")
+        self.assertTrue(rows)
+        unknown_rows = [row for row in rows if row[1] == "<unknown>"]
+        self.assertEqual(len(unknown_rows), 1)
+        self.assertEqual(json.loads(unknown_rows[0][5])["reason"],
+                         "unknown_prompt")
+        blob = "\n".join(" ".join(str(cell) for cell in row) for row in rows)
+        self.assertNotIn(DISPATCH_SECRET, blob)
+        self.assertEqual(
+            {json.loads(row[5])["transport"] for row in rows},
+            {"sdk", "jsonrpc"})
+
+    def test_audit_failure_never_breaks_dispatch_and_audit_redacts_values(self):
+        original = self.correlation.audit_event
+
+        def broken_audit(*args, **kwargs):
+            raise RuntimeError(f"audit unavailable {DISPATCH_SECRET}")
+
+        self.correlation.audit_event = broken_audit
+        try:
+            out = self.server.run_tool("starling_status", {})
+        finally:
+            self.correlation.audit_event = original
+        self.assertIn("starling", out)
+        self.assertFalse(out.startswith("[error]"))
+        self.assertNotIn(DISPATCH_SECRET, out)
+        # Failed audit writes are swallowed and must not create a tool row.
+        self.assertEqual(self._audit_rows("tool.call"), [])
+
+        ok = self.correlation.audit_event(
+            "audit.test", tool_name="x", target_type="test",
+            target_id="x", outcome="success",
+            detail={"note": DISPATCH_SECRET,
+                    "header": "Authorization: Bearer abc123token"})
+        self.assertTrue(ok)
+        rows = self._audit_rows("audit.test")
+        self.assertEqual(len(rows), 1)
+        blob = " ".join(str(cell) for cell in rows[0])
+        self.assertNotIn(DISPATCH_SECRET, blob)
+        self.assertNotIn("abc123token", blob)
+        self.assertIn("[REDACTED]", blob)

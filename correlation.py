@@ -152,6 +152,28 @@ def _audit_conn(conn, action, case_name="", tool_name="", target_type="",
     )
 
 
+def audit_event(action, case_name="", tool_name="", target_type="",
+                target_id="", outcome="", detail=None):
+    """Append one sanitized audit event; return True when persisted.
+
+    This is a best-effort boundary for transport-level dispatch logging: a
+    failure to write the audit row must never break the tool call or echo
+    argument/secret material. All fields pass through Phase 1A sanitization
+    (including secret redaction) before storage.
+    """
+    try:
+        with _LOCK:
+            with _session() as conn:
+                _audit_conn(
+                    conn, action, case_name=case_name, tool_name=tool_name,
+                    target_type=target_type, target_id=target_id,
+                    outcome=outcome, detail=detail,
+                )
+        return True
+    except Exception:  # noqa: BLE001 - audit is best-effort, never fatal
+        return False
+
+
 def _insert_observation_conn(conn, case_name, *, tool_name, provider, source_key,
                              origin, query, query_args, raw_output, outcome,
                              source_url="", observed_at="", expires_at=""):
