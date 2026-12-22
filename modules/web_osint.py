@@ -317,8 +317,12 @@ def robots_txt(url: str) -> str:
 
     def produce():
         resp, body, _ = _fetch(robots_url, max_bytes=200_000)
-        if resp.status_code != 200:
+        if resp.status_code in (404, 410):
             return {"status": resp.status_code}
+        if resp.status_code == 429 or resp.status_code >= 500:
+            raise RuntimeError(f"robots.txt upstream failure (HTTP {resp.status_code})")
+        if resp.status_code != 200:
+            raise RuntimeError(f"robots.txt unexpected HTTP {resp.status_code}")
         disallow, allow, sitemaps, agents = [], [], [], []
         for raw in body.splitlines():
             line = raw.split("#", 1)[0].strip()

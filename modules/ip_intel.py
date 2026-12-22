@@ -99,10 +99,12 @@ def ip_geo(ip: str) -> str:
             "?fields=status,message,country,countryCode,regionName,city,zip,"
             "lat,lon,timezone,isp,org,as,asname,reverse,mobile,proxy,hosting,query"
         )
-        if not data:
-            return {"status": "notfound"}
+        if not data or not isinstance(data, dict):
+            raise RuntimeError("ip-api returned an empty or malformed response")
         if data.get("status") != "success":
-            return {"status": "fail", "message": data.get("message", "unknown")}
+            raise RuntimeError(
+                f"ip-api lookup failed: {data.get('message', 'unknown error')}"
+            )
         return data
 
     try:

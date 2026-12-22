@@ -165,8 +165,10 @@ def dns_lookup(domain: str, record_type: str = "A") -> str:
             return {"status": "nxdomain", "records": []}
         except dns.resolver.NoAnswer:
             return {"status": "noanswer", "records": []}
-        except dns.resolver.NoNameservers:
-            return {"status": "nonameservers", "records": []}
+        except dns.resolver.NoNameservers as exc:
+            # SERVFAIL/refused/no reachable nameserver is transient, never a
+            # negative DNS finding and never cached.
+            raise RuntimeError(f"DNS {rtype} lookup failed: {exc}") from exc
         records = []
         for rr in answers:
             if rtype == "MX":
@@ -510,6 +512,12 @@ def domain_permutations(domain: str, max_checks: int = 25) -> str:
         if candidates and errors == len(candidates):
             raise RuntimeError(
                 f"DNS checks failed for all {len(candidates)} permutation(s) of {name}")
+        if not resolving and errors:
+            # Never cache a negative result when transient DNS failures could
+            # have hidden a resolving permutation.
+            raise RuntimeError(
+                f"DNS checks incomplete for {name}: {errors} of "
+                f"{len(candidates)} candidate(s) failed transiently")
         return {
             "domain": name,
             "checked": candidates,
@@ -533,6 +541,9 @@ def domain_permutations(domain: str, max_checks: int = 25) -> str:
         lines.append("- no tested permutations resolve via A/AAAA/MX")
     if data.get("checked"):
         lines.append("- checked: " + ", ".join(data["checked"]))
+    if data.get("errors"):
+        lines.append(f"- note: {data['errors']} candidate(s) could not be checked "
+                     "due to transient DNS errors")
     if data.get("errors"):
         lines.append(f"- note: {data['errors']} check(s) unverified due to DNS errors")
     return utils.finalize("\n".join(lines))

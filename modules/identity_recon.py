@@ -269,24 +269,41 @@ def username_search(username: str) -> str:
                 url = template.format(name)
                 try:
                     resp = client.get(url)
-                except Exception:
-                    return None
+                except Exception as exc:
+                    return "transient", f"{site}: {type(exc).__name__}"
+                status = getattr(resp, "status_code", 0)
+                if status in (404, 410):
+                    return "missing", None
+                if status == 429 or status >= 500 or status in (401, 403, 408):
+                    return "transient", f"{site}: HTTP {status}"
+                if status != 200:
+                    # Unusual redirects/4xx are not proof of a missing profile.
+                    return "transient", f"{site}: HTTP {status}"
                 body = resp.text
                 low = body.lower()
-                if resp.status_code != 200 or name.lower() not in low:
-                    return None
+                if name.lower() not in low:
+                    return "missing", None
                 if any(marker in low for marker in deny):
-                    return None
+                    return "missing", None
                 title = re.search(r"(?is)<title[^>]*>(.*?)</title>", body)
                 title = title.group(1) if title else ""
                 label = "confirmed page" if name.lower() in title.lower() else "unverified"
                 if site in ("Reddit", "Instagram"):
                     label = "unverified (login/bot wall)"
-                return f"{site} [{label}]: {url}"
+                return "hit", f"{site} [{label}]: {url}"
 
             with ThreadPoolExecutor(max_workers=5) as pool:
-                hits = [hit for hit in pool.map(probe, PROBE_SITES) if hit]
-        return {"method": "http probe", "found": hits, "checked": len(PROBE_SITES)}
+                results = list(pool.map(probe, PROBE_SITES))
+        hits = [value for kind, value in results if kind == "hit"]
+        failures = [value for kind, value in results if kind == "transient"]
+        checked = sum(1 for kind, _ in results if kind in ("hit", "missing"))
+        if not hits and failures:
+            sample = failures[0] if failures else "unknown"
+            raise RuntimeError(
+                f"username probe incomplete for '{name}': {len(failures)} of "
+                f"{len(PROBE_SITES)} site(s) failed transiently ({sample})"
+            )
+        return {"method": "http probe", "found": hits, "checked": checked}
 
     try:
         data, hit = cache.cached(key, 43200, produce)
