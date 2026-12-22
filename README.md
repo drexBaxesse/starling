@@ -91,6 +91,15 @@ prefix/ASN above are samples — real output comes from the live sources.
 - **Honest negative evidence.** NXDOMAIN/404-style definitive answers are
   cached; timeouts, SERVFAIL and upstream 404/5xx overloads are returned as
   `[error]` and never cached as *"nothing exists"*.
+- **Phase 1A evidence foundation (storage only).** Versioned SQLite
+  migrations (`PRAGMA user_version`, recorded checksums), inventoried
+  pre-migration backups under `data/backups/`, append-only observations /
+  evidence / assessments / audit rows enforced by database triggers,
+  case-scoped evidence links, fail-closed persistence sanitization, and an
+  explicit versioned source-independence policy. Automatic capture records
+  raw observations only; it never auto-promotes tool output to a verified
+  finding. Corroboration requires at least two eligible independent source
+  groups under policy version 1.
 - **Graceful degradation.** A missing library, rate limit or malformed
   upstream payload becomes a short `[error]` string — never a traceback.
 
@@ -449,7 +458,10 @@ paths resolve against the project directory, not the process CWD.
 | Variable | Default | Purpose |
 |---|---|---|
 | `STARLING_CACHE_DB` | `data/starling_cache.db` | response cache |
-| `STARLING_ENTITIES_DB` | `data/starling_entities.db` | entity graph |
+| `STARLING_ENTITIES_DB` | `data/starling_entities.db` | entity graph + Phase 1A evidence DB |
+| `STARLING_BACKUP_DIR` | `<db_dir>/backups/` | inventoried pre-migration backups |
+| `STARLING_BACKUP_RETENTION_DAYS` | `7` | automatic backup retention window |
+| `STARLING_BACKUP_MAX` | `5` | recent automatic backups retained |
 | `STARLING_REPORT_DIR` | `reports/` | dossier output |
 | `STARLING_MAX_CHARS` | `3500` | hard cap per tool response |
 | `STARLING_LIST_CAP` | `100` | default list truncation |
@@ -529,6 +541,16 @@ graph tool/report/export accepts the same `case` argument.
   page existence or textual matches, not ownership or certainty.
 - **Local by default.** Results live in SQLite under the project directory.
   Nothing is uploaded; no key is required to run.
+- **Evidence integrity.** Observations, evidence, assessments, assessment
+  sources, source-policy rows and the audit log are append-only via SQLite
+  triggers; corrections create new superseding records. Cross-case links and
+  mixed-case evidence are rejected by composite constraints and triggers.
+  Stored database/backup/report files use owner-only permissions (`0600`/
+  `0700`). Secrets are stripped recursively before persistence and the
+  sanitizer fails closed: a sanitization error aborts the write. Hashes cover
+  sanitized stored content, never raw unsanitized responses. See
+  `SECURITY.md` for the migration, backup inventory, rollback and recovery
+  procedure.
 
 ### Testing
 
@@ -543,7 +565,11 @@ redaction in outputs, error strings and cache rows, conditional tool
 registration, module filtering, all recon tools above (including SSRF /
 private-IP rejection and error semantics), rate-limiter spacing, graph case
 isolation, legacy-schema migration, pivot/export generation, prompts, and
-JSON-RPC framing.
+JSON-RPC framing. Phase 1A adds regression coverage for fresh/legacy/WAL
+migrations, interrupted-migration rollback, simultaneous migration attempts,
+backup inventory/retention, immutable evidence triggers, source-independence
+policy enforcement, raw-database secret scans, fail-closed sanitization,
+investigation isolation and concurrent writes.
 
 ## Verification & Self-Audit
 

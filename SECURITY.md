@@ -74,7 +74,62 @@ host). It is not a network service and exposes no listening port.
   list (never `shell=True`) with a timeout. No other tool executes code.
 - **Data at rest.** Cache/graph/reports can contain sensitive personal
   data. They are git-ignored by default; review dossiers before sharing and
-  never commit `data/` or `reports/`.
+  never commit `data/` or `reports/`. Starling creates the database, backup
+  and report directories with restrictive permissions (`0700`) and files
+  with `0600` where the OS supports POSIX modes.
+- **Phase 1A evidence model and sanitization.** The entity DB is migrated to
+  schema version 2 via transactional, checksum-recorded migrations.
+  Observations, evidence, assessments, assessment sources, source-policy
+  rows and audit-log entries are append-only (database triggers reject
+  UPDATE/DELETE); corrections supersede earlier records. Tool transport is
+  not wired to automatic evidence promotion: automatic capture stores raw
+  observations, and only an explicit service call creates an unverified
+  assertion or references a successful tool observation. Transient errors
+  cannot support observation evidence. `corroborated`/`verified` assessments
+  require at least two eligible independence groups from the versioned
+  source-policy table (`source_policy`); distinct provider names from the
+  same group (for example `crt.sh` and `certspotter`) count once. Secrets
+  (authorization headers, cookies, tokens, passwords, credentials) are
+  stripped recursively before storage; sanitization failures abort instead
+  of storing raw data. `output_sha256` hashes sanitized stored content.
+  Persisted secrets can still exist in legacy backups made before redaction
+  or in OS-level snapshots — encrypt disks and restrict local access.
+
+### Migrations, backups, rollback and recovery
+
+- **Before migration:** a standalone SQLite backup is created with the
+  online backup API, checked with `PRAGMA integrity_check`, hashed
+  (SHA-256), and registered in `<backup_dir>/backup_inventory.json` with
+  timestamp, source/target schema version, size, sensitivity label
+  (`pre_redaction_sensitive`), recoverability, and retention status.
+  `STARLING_BACKUP_DIR` overrides the default `<db_dir>/backups/`; directory
+  mode is `0700`, files `0600`. Backup inventory updates are serialized with
+  a process/thread lock and atomic replace.
+- **Migration transaction:** schema changes and legacy redaction run inside
+  `BEGIN IMMEDIATE`; `PRAGMA user_version` is authoritative and
+  `schema_migrations` records version/name/time/checksum. On any error the
+  transaction rolls back, the live DB stays at its prior version, and the
+  backup is marked `migration_failed` and retained. WAL frames are captured
+  by the backup API and checkpointed. Checksums are verified on startup;
+  tampered or newer-than-supported schemas are refused.
+- **Automatic retention:** old surplus backups may be purged best-effort
+  after successful migration (default 7 days / keep 5 newest). Starling
+  never automatically deletes a failed-migration backup or the only
+  recoverable backup. Purge is best-effort overwrite+unlink; SSD wear
+  levelling, CoW filesystems and snapshots can retain blocks, so use
+  full-disk encryption for strong guarantees. The inventory keeps a record
+  of purged entries.
+- **Recovery / rollback (manual):** stop the Starling server. Read
+  `backup_inventory.json`, choose the newest entry with
+  `status` `verified` or `migration_succeeded` (or a
+  `migration_failed` backup if rolling back a failed attempt), and verify it
+  with `PRAGMA integrity_check` and the recorded SHA-256. With the server
+  stopped, move the current DB (and any `-wal`/`-shm` files) aside, copy the
+  verified backup to the original DB path with mode `0600`, then restart.
+  The backup retains the pre-migration schema/version; the service will
+  re-run migrations on next access and create a fresh backup. Never restore
+  a pre-redaction backup onto shared or unencrypted storage: it may contain
+  credentials that the migrated live DB has redacted.
 - **Outbound calls** go only to the documented public sources (crt.sh,
   RIPEstat, Shodan InternetDB/API, RDAP, Gravatar, GitHub, HIBP, VirusTotal,
   Wayback CDX, DuckDuckGo, and the curated username-probe sites), spaced by
@@ -84,7 +139,7 @@ host). It is not a network service and exposes no listening port.
 ## Scope
 
 **In scope:** `server.py`, `utils.py`, `cache.py`, `correlation.py`,
-`modules/`, `scripts/`, installers, Dockerfile, CI workflows.
+`evidence.py`, `modules/`, `scripts/`, installers, Dockerfile, CI workflows.
 
 **Out of scope:** the MCP client/host you connect to, upstream APIs'
 security, the optional `sherlock`/`maigret` binaries, data you generated,

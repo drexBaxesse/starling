@@ -508,6 +508,25 @@ def error(message):
     return truncate("[error] " + redact_secrets(clean_text(message)))
 
 
+def secure_file(path, mode=0o600):
+    """Best-effort restrictive permissions for a sensitive local file."""
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+    return path
+
+
+def secure_dir(path, mode=0o700):
+    """Create a directory and apply restrictive permissions best-effort."""
+    os.makedirs(path, mode=mode, exist_ok=True)
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+    return path
+
+
 def project_path(value, default, base_dir):
     """Resolve an optional file path against the project, not the CWD.
 

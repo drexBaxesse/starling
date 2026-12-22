@@ -36,11 +36,13 @@ CREATE INDEX IF NOT EXISTS idx_cache_expires ON cache(expires_at);
 
 
 def _connect():
-    os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
+    utils.secure_dir(os.path.dirname(os.path.abspath(DB_PATH)), 0o700)
     conn = sqlite3.connect(DB_PATH, timeout=15)
+    conn.execute("PRAGMA secure_delete=ON")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.executescript(_SCHEMA)
+    utils.secure_file(DB_PATH, 0o600)
     return conn
 
 

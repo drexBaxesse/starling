@@ -8,6 +8,27 @@ All notable changes to Starling are documented here, following
 
 ### Added
 
+- **Phase 1A evidence foundation** (`evidence.py`, `correlation.py`,
+  `tests/test_evidence.py`, docs): versioned SQLite migrations
+  (v1 baseline entity graph, v2 evidence/provenance foundation) with
+  transactional apply, checksum verification, WAL-safe standalone
+  pre-migration backups, an explicit backup inventory with sensitivity and
+  retention metadata, and safe retention that preserves failed-migration and
+  the only recoverable backup. Added append-only observations, evidence,
+  entity/link evidence links, evidence links, evidence assessments,
+  assessment sources, entity aliases, audit log and investigations tables,
+  enforced by database triggers; investigation isolation via composite
+  foreign keys and link triggers; a versioned source-independence policy
+  (`source_policy` v1) requiring two eligible independent groups for
+  corroboration; fail-closed recursive persistence sanitization with hashes
+  over sanitized stored content; owner-only database/backup/report
+  permissions; and evidence service helpers (`record_observation`,
+  `record_evidence`, `add_evidence_assessment`, `get_observation`,
+  `get_entity_evidence`). Automatic graph writes append unverified
+  assertion/observation evidence but never fabricate verification. Existing
+  entity/link IDs, APIs and 98 baseline tests are preserved (120 total
+  offline tests). Migration/backup rollback and recovery are documented in
+  `SECURITY.md`.
 - CI matrix (Python 3.10/3.11/3.12) with offline tests, `ruff`, `mypy`, and
   coverage reported to the Actions step summary (`.github/workflows/ci.yml`).
 - Security scanning workflow (`.github/workflows/security-scan.yml`):

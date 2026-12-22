@@ -13,9 +13,11 @@ import os
 import re
 import sqlite3
 import threading
+import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
+import evidence
 import utils
 
 _ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -32,81 +34,18 @@ REPORT_DIR = utils.project_path(
 )
 _LOCK = threading.Lock()
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS entities (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    type       TEXT NOT NULL,
-    value      TEXT NOT NULL,
-    source     TEXT NOT NULL DEFAULT 'manual',
-    confidence TEXT NOT NULL DEFAULT 'unknown',
-    notes      TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL,
-    case_name  TEXT NOT NULL DEFAULT 'default',
-    UNIQUE(case_name, type, value)
-);
-CREATE TABLE IF NOT EXISTS links (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    src_id     INTEGER NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
-    dst_id     INTEGER NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
-    relation   TEXT NOT NULL,
-    notes      TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL,
-    UNIQUE(src_id, dst_id, relation)
-);
-CREATE INDEX IF NOT EXISTS idx_entities_type ON entities(type);
-CREATE INDEX IF NOT EXISTS idx_links_src ON links(src_id);
-CREATE INDEX IF NOT EXISTS idx_links_dst ON links(dst_id);
-"""
-
-
 def _now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _migrate_case_column(conn):
-    """Rebuild a pre-case ``entities`` table, preserving ids and links.
-
-    SQLite cannot alter a UNIQUE constraint in place, so an old table
-    (``UNIQUE(type, value)`` and no ``case_name``) is copied into the new
-    shape with every row assigned to the ``default`` case. Foreign keys are
-    disabled by the caller during the rebuild so existing link rows (which
-    reference the preserved ids) survive the DROP/RENAME.
-    """
-    columns = [row[1] for row in conn.execute("PRAGMA table_info(entities)").fetchall()]
-    if not columns or "case_name" in columns:
-        return
-    conn.executescript("""
-CREATE TABLE entities_case_new (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    type       TEXT NOT NULL,
-    value      TEXT NOT NULL,
-    source     TEXT NOT NULL DEFAULT 'manual',
-    confidence TEXT NOT NULL DEFAULT 'unknown',
-    notes      TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL,
-    case_name  TEXT NOT NULL DEFAULT 'default',
-    UNIQUE(case_name, type, value)
-);
-INSERT INTO entities_case_new(id, type, value, source, confidence, notes, created_at, case_name)
-    SELECT id, type, value, source, confidence, notes, created_at, 'default' FROM entities;
-DROP TABLE entities;
-ALTER TABLE entities_case_new RENAME TO entities;
-CREATE INDEX IF NOT EXISTS idx_entities_type ON entities(type);
-CREATE INDEX IF NOT EXISTS idx_entities_case ON entities(case_name);
-""")
-
-
 def _connect():
-    os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=15)
+    evidence.ensure_migrated(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.execute("PRAGMA busy_timeout=30000")
+    conn.execute("PRAGMA secure_delete=ON")
     conn.execute("PRAGMA journal_mode=WAL")
-    # OFF only until the (possible) case migration has run; ON afterwards.
-    conn.execute("PRAGMA foreign_keys=OFF")
-    conn.executescript(_SCHEMA)
-    _migrate_case_column(conn)
-    # Created after migration: a legacy entities table has no case_name yet.
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_entities_case ON entities(case_name)")
     conn.execute("PRAGMA foreign_keys=ON")
+    utils.secure_file(DB_PATH, 0o600)
     return conn
 
 
@@ -122,7 +61,8 @@ def _session():
 
 
 def _norm_type(entity_type):
-    value = re.sub(r"[^a-z0-9_.-]+", "_", str(entity_type or "").strip().lower())
+    value = re.sub(r"[^a-z0-9_.-]+", "_",
+                   evidence.sanitize_text(str(entity_type or "").strip().lower()))
     value = value.strip("_")
     if not value:
         raise ValueError("entity_type must not be empty")
@@ -133,24 +73,31 @@ def _norm_type(entity_type):
 
 def _norm_case(case):
     """Normalize an investigation-workspace (case) name; empty -> default."""
-    text = utils.clean_text(case if case is not None else "default")[:64].strip()
+    raw = evidence.sanitize_text(case if case is not None else "default")
+    text = utils.clean_text(raw)[:64].strip()
     return text or "default"
 
 
 def _clean(value, limit=1000):
-    text = utils.clean_text(value)
+    text = utils.clean_text(evidence.sanitize_text(value))
     if not text:
         raise ValueError("value must not be empty")
     return text[:limit]
 
 
 _CONFIDENCE_RANK = {"unknown": 0, "unverified": 1, "low": 1, "medium": 2, "high": 3}
+_EVIDENCE_CONFIDENCE = {"unknown", "low", "medium", "high"}
+
+
+def _evidence_confidence(value):
+    text = evidence.sanitize_text(value).strip().lower()[:32]
+    return text if text in _EVIDENCE_CONFIDENCE else "unknown"
 
 
 def _merge_sources(existing, new):
     """Accumulate provenance instead of replacing it on an upsert."""
     parts = [p.strip() for p in str(existing or "").split(",") if p.strip()]
-    candidate = str(new or "").strip()
+    candidate = evidence.sanitize_text(new).strip()
     if candidate and candidate not in parts:
         parts.append(candidate)
     return ", ".join(parts)[:120] or "manual"
@@ -158,11 +105,152 @@ def _merge_sources(existing, new):
 
 def _stronger_confidence(existing, new):
     """Never silently downgrade a stored confidence on an upsert."""
-    old = str(existing or "unknown").strip().lower()
-    fresh = str(new or "unknown").strip().lower()
+    old = evidence.sanitize_text(existing or "unknown").strip().lower()
+    fresh = evidence.sanitize_text(new or "unknown").strip().lower()
     if _CONFIDENCE_RANK.get(fresh, 0) > _CONFIDENCE_RANK.get(old, 0):
         return fresh
     return old
+
+
+def _ensure_investigation(conn, case_name):
+    now = _now()
+    conn.execute(
+        "INSERT OR IGNORE INTO investigations "
+        "(case_name, title, scope, status, notes, created_at, updated_at) "
+        "VALUES(?,?,?,?,?,?,?)",
+        (case_name, case_name, "", "active", "", now, now),
+    )
+
+
+def _audit_conn(conn, action, case_name="", tool_name="", target_type="",
+                target_id="", outcome="", detail=None):
+    safe = {
+        "action": evidence.sanitize_text(action, 120),
+        "case_name": evidence.sanitize_text(case_name, 64),
+        "tool_name": evidence.sanitize_text(tool_name, 120),
+        "target_type": evidence.sanitize_text(target_type, 64),
+        "target_id": evidence.sanitize_text(target_id, 120),
+        "outcome": evidence.sanitize_text(outcome, 64),
+        "detail_json": evidence.sanitize_json(detail or {}, 2000),
+    }
+    conn.execute(
+        "INSERT INTO audit_log(event_id, created_at, action, case_name, "
+        "tool_name, target_type, target_id, outcome, detail_json, "
+        "sanitizer_version) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        (
+            "audit_" + uuid.uuid4().hex,
+            _now(),
+            safe["action"],
+            safe["case_name"],
+            safe["tool_name"],
+            safe["target_type"],
+            safe["target_id"],
+            safe["outcome"],
+            safe["detail_json"],
+            evidence.SANITIZER_VERSION,
+        ),
+    )
+
+
+def _insert_observation_conn(conn, case_name, *, tool_name, provider, source_key,
+                             origin, query, query_args, raw_output, outcome,
+                             source_url="", observed_at="", expires_at=""):
+    if origin not in ("tool", "manual", "external"):
+        raise ValueError(f"unsupported observation origin: {origin}")
+    if outcome not in ("success", "empty", "not_found", "asserted",
+                       "transient_error", "error"):
+        raise ValueError(f"unsupported observation outcome: {outcome}")
+    _ensure_investigation(conn, case_name)
+    raw_text = evidence.sanitize_text(raw_output)
+    stored_output = evidence.sanitize_text(raw_text, 200_000)
+    truncated = 1 if len(raw_text) > 200_000 else 0
+    safe_tool = evidence.sanitize_text(tool_name, 120) or "unknown"
+    safe_provider = evidence.sanitize_text(provider, 120)
+    safe_source = evidence.sanitize_text(source_key or safe_tool, 120) or "unknown"
+    safe_query = evidence.sanitize_text(query, 2000)
+    safe_args = evidence.sanitize_json(query_args or {}, 20_000)
+    safe_url = evidence.sanitize_text(source_url, 2000)
+    stamp = _now()
+    observation_id = "obs_" + uuid.uuid4().hex
+    conn.execute(
+        "INSERT INTO observations(observation_id, case_name, tool_name, "
+        "provider, source_key, origin, query, query_args_json, raw_output, "
+        "output_sha256, output_truncated, source_url, outcome, "
+        "sanitizer_version, observed_at, collected_at, expires_at, created_at) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            observation_id, case_name, safe_tool, safe_provider, safe_source,
+            origin, safe_query, safe_args, stored_output,
+            evidence.sanitized_sha256(stored_output), truncated, safe_url,
+            outcome, evidence.SANITIZER_VERSION,
+            evidence.sanitize_text(observed_at, 64) or stamp,
+            stamp,
+            evidence.sanitize_text(expires_at, 64) or None,
+            stamp,
+        ),
+    )
+    return observation_id
+
+
+def _get_observation_conn(conn, observation_id, case_name):
+    return conn.execute(
+        "SELECT observation_id, case_name, tool_name, provider, source_key, "
+        "origin, query, raw_output, outcome FROM observations "
+        "WHERE observation_id = ? AND case_name = ?",
+        (str(observation_id or "").strip(), case_name),
+    ).fetchone()
+
+
+def _insert_evidence_conn(conn, case_name, *, observation_id, claim, claim_kind,
+                          confidence="unknown", rationale="", supersedes="",
+                          entity_ids=(), link_ids=(), supporting_ids=()):
+    if claim_kind not in ("observation", "assertion", "inference", "hypothesis"):
+        raise ValueError(f"unsupported claim_kind: {claim_kind}")
+    conf = _evidence_confidence(confidence)
+    if str(confidence).strip().lower() not in _EVIDENCE_CONFIDENCE:
+        raise ValueError(
+            "confidence must be one of: unknown, low, medium, high"
+        )
+    safe_claim = evidence.sanitize_text(claim, 4000)
+    if not safe_claim:
+        raise ValueError("evidence claim must not be empty")
+    safe_rationale = evidence.sanitize_text(rationale, 4000)
+    safe_obs = str(observation_id or "").strip() or None
+    safe_super = str(supersedes or "").strip() or None
+    if claim_kind in ("observation", "assertion") and not safe_obs:
+        raise ValueError(f"{claim_kind} evidence requires an observation_id")
+    if claim_kind in ("inference", "hypothesis") and not supporting_ids:
+        raise ValueError(f"{claim_kind} evidence requires supporting evidence")
+    _ensure_investigation(conn, case_name)
+    evidence_id = "ev_" + uuid.uuid4().hex
+    conn.execute(
+        "INSERT INTO evidence(evidence_id, case_name, observation_id, claim, "
+        "claim_kind, confidence, confidence_rationale, supersedes_evidence_id, "
+        "sanitizer_version, created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        (
+            evidence_id, case_name, safe_obs, safe_claim, claim_kind, conf,
+            safe_rationale, safe_super, evidence.SANITIZER_VERSION, _now(),
+        ),
+    )
+    for entity_id in entity_ids:
+        conn.execute(
+            "INSERT INTO entity_evidence(entity_id, evidence_id, case_name) "
+            "VALUES(?,?,?)",
+            (int(entity_id), evidence_id, case_name),
+        )
+    for link_id in link_ids:
+        conn.execute(
+            "INSERT INTO link_evidence(link_id, evidence_id, case_name) "
+            "VALUES(?,?,?)",
+            (int(link_id), evidence_id, case_name),
+        )
+    for supporting in supporting_ids:
+        conn.execute(
+            "INSERT INTO evidence_links(derived_id, supporting_id, relation, "
+            "case_name) VALUES(?,?,?,?)",
+            (evidence_id, str(supporting), "supports", case_name),
+        )
+    return evidence_id
 
 
 def _find(conn, ref, case_name="default"):
@@ -215,9 +303,297 @@ def _find(conn, ref, case_name="default"):
     return None
 
 
+def record_observation(tool_name: str, query: str = "", raw_output: str = "",
+                       source_key: str = "", provider: str = "",
+                       origin: str = "tool", outcome: str = "success",
+                       query_args=None, source_url: str = "",
+                       case: str = "default", observed_at: str = "",
+                       expires_at: str = "") -> str:
+    """Persist one sanitized observation and return its ``obs_...`` id.
+
+    This is the Phase 1A service boundary. It never creates evidence or a
+    finding: collection facts remain raw observations until an explicit
+    evidence record references the successful observation.
+    """
+    try:
+        key = (evidence.sanitize_text(source_key, 120).strip().lower()
+               or evidence.sanitize_text(tool_name, 120).strip().lower()
+               or "unknown")
+        case_name = _norm_case(case)
+        with _LOCK:
+            with _session() as conn:
+                obs_id = _insert_observation_conn(
+                    conn, case_name,
+                    tool_name=tool_name, provider=provider, source_key=key,
+                    origin=origin, query=query, query_args=query_args,
+                    raw_output=raw_output, outcome=outcome, source_url=source_url,
+                    observed_at=observed_at, expires_at=expires_at,
+                )
+                _audit_conn(
+                    conn, "observation.recorded", case_name=case_name,
+                    tool_name=tool_name, target_type="observation",
+                    target_id=obs_id, outcome=outcome,
+                    detail={"origin": origin, "source_key": key},
+                )
+                return obs_id
+    except (TypeError, ValueError, sqlite3.Error) as exc:
+        return utils.error(f"record_observation: {exc}")
+
+
+def record_evidence(claim: str, claim_kind: str = "assertion",
+                    observation_id: str = "", confidence: str = "unknown",
+                    rationale: str = "", entity: str = "", link_id: str = "",
+                    supporting_ids=None, supersedes: str = "",
+                    case: str = "default") -> str:
+    """Append immutable evidence, attach it to case-scoped targets, return id."""
+    try:
+        case_name = _norm_case(case)
+        supporting = [str(item).strip() for item in (supporting_ids or []) if str(item).strip()]
+        with _LOCK:
+            with _session() as conn:
+                _ensure_investigation(conn, case_name)
+                entity_ids = []
+                if entity not in ("", None):
+                    ent = _find(conn, entity, case_name)
+                    if not ent:
+                        raise ValueError(f"entity not found in case '{case_name}': {entity}")
+                    entity_ids.append(ent[0])
+                link_ids = []
+                if link_id not in ("", None):
+                    try:
+                        lid = int(str(link_id).strip())
+                    except ValueError as exc:
+                        raise ValueError("link_id must be an integer") from exc
+                    row = conn.execute(
+                        "SELECT l.id FROM links l JOIN entities s ON s.id=l.src_id "
+                        "JOIN entities d ON d.id=l.dst_id "
+                        "WHERE l.id=? AND s.case_name=? AND d.case_name=?",
+                        (lid, case_name, case_name),
+                    ).fetchone()
+                    if not row:
+                        raise ValueError(f"link not found in case '{case_name}': {link_id}")
+                    link_ids.append(row[0])
+                if not entity_ids and not link_ids:
+                    raise ValueError("evidence must target an entity or link in the case")
+                if claim_kind == "observation":
+                    obs = _get_observation_conn(conn, observation_id, case_name)
+                    if not obs or obs[5] != "tool" or obs[8] not in (
+                            "success", "empty", "not_found"):
+                        raise ValueError(
+                            "observation evidence requires a successful tool "
+                            "observation in the same case"
+                        )
+                elif claim_kind == "assertion":
+                    obs = _get_observation_conn(conn, observation_id, case_name)
+                    if not obs or obs[5] not in ("manual", "external") or obs[8] != "asserted":
+                        raise ValueError(
+                            "assertion evidence requires a manual/external "
+                            "asserted observation in the same case"
+                        )
+                for support in supporting:
+                    row = conn.execute(
+                        "SELECT 1 FROM evidence WHERE evidence_id=? AND case_name=?",
+                        (support, case_name),
+                    ).fetchone()
+                    if not row:
+                        raise ValueError(
+                            f"supporting evidence not found in case '{case_name}': {support}"
+                        )
+                if supersedes:
+                    row = conn.execute(
+                        "SELECT 1 FROM evidence WHERE evidence_id=? AND case_name=?",
+                        (str(supersedes).strip(), case_name),
+                    ).fetchone()
+                    if not row:
+                        raise ValueError(
+                            f"superseded evidence not found in case '{case_name}': {supersedes}"
+                        )
+                ev_id = _insert_evidence_conn(
+                    conn, case_name,
+                    observation_id=observation_id, claim=claim,
+                    claim_kind=claim_kind, confidence=confidence,
+                    rationale=rationale, supersedes=supersedes,
+                    entity_ids=entity_ids, link_ids=link_ids,
+                    supporting_ids=supporting,
+                )
+                _audit_conn(
+                    conn, "evidence.recorded", case_name=case_name,
+                    tool_name="record_evidence", target_type="evidence",
+                    target_id=ev_id, outcome="recorded",
+                    detail={"claim_kind": claim_kind, "confidence": confidence},
+                )
+                return ev_id
+    except (TypeError, ValueError, sqlite3.Error) as exc:
+        return utils.error(f"record_evidence: {exc}")
+
+
+def add_evidence_assessment(evidence_id: str, status: str = "unverified",
+                            rationale: str = "",
+                            policy_version: int = evidence.SOURCE_POLICY_VERSION,
+                            supersedes_assessment: str = "",
+                            case: str = "default") -> str:
+    """Append a verification assessment, enforced by DB corroboration triggers."""
+    try:
+        if status not in ("unverified", "corroborated", "verified", "disputed"):
+            raise ValueError(
+                "status must be one of: unverified, corroborated, verified, disputed"
+            )
+        try:
+            policy = int(policy_version)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("policy_version must be an integer") from exc
+        case_name = _norm_case(case)
+        safe_rationale = evidence.sanitize_text(rationale, 4000)
+        with _LOCK:
+            with _session() as conn:
+                row = conn.execute(
+                    "SELECT 1 FROM evidence WHERE evidence_id=? AND case_name=?",
+                    (str(evidence_id).strip(), case_name),
+                ).fetchone()
+                if not row:
+                    raise ValueError(
+                        f"evidence not found in case '{case_name}': {evidence_id}"
+                    )
+                groups = []
+                if status in ("corroborated", "verified"):
+                    groups = conn.execute(
+                        """
+                        WITH RECURSIVE support(eid) AS (
+                            SELECT ?
+                            UNION
+                            SELECT el.supporting_id
+                            FROM evidence_links el
+                            JOIN support s ON el.derived_id = s.eid
+                            WHERE el.case_name = ? AND el.relation = 'supports'
+                        )
+                        SELECT sp.independence_group, MIN(e.evidence_id)
+                        FROM support x
+                        JOIN evidence e
+                          ON e.evidence_id = x.eid AND e.case_name = ?
+                        JOIN observations o
+                          ON o.observation_id = e.observation_id
+                         AND o.case_name = ?
+                        JOIN source_policy sp
+                          ON sp.source_key = o.source_key
+                         AND sp.policy_version = ?
+                        WHERE e.claim_kind = 'observation'
+                          AND o.origin = 'tool'
+                          AND o.outcome IN ('success', 'empty', 'not_found')
+                          AND sp.corroboration_eligible = 1
+                        GROUP BY sp.independence_group
+                        ORDER BY sp.independence_group
+                        """,
+                        (str(evidence_id).strip(), case_name, case_name,
+                         case_name, policy),
+                    ).fetchall()
+                    if len(groups) < 2:
+                        raise ValueError(
+                            "corroborated/verified evidence requires at least two "
+                            "independent eligible source groups under the policy"
+                        )
+                if supersedes_assessment:
+                    sup = conn.execute(
+                        "SELECT 1 FROM evidence_assessments "
+                        "WHERE assessment_id=? AND case_name=?",
+                        (str(supersedes_assessment).strip(), case_name),
+                    ).fetchone()
+                    if not sup:
+                        raise ValueError(
+                            f"superseded assessment not found in case '{case_name}'"
+                        )
+                assessment_id = "as_" + uuid.uuid4().hex
+                conn.execute(
+                    "INSERT INTO evidence_assessments(assessment_id, case_name, "
+                    "evidence_id, status, rationale, policy_version, "
+                    "supersedes_assessment_id, created_at) VALUES(?,?,?,?,?,?,?,?)",
+                    (
+                        assessment_id, case_name, str(evidence_id).strip(),
+                        status, safe_rationale, policy,
+                        str(supersedes_assessment).strip() or None, _now(),
+                    ),
+                )
+                for group, supporting_id in groups:
+                    conn.execute(
+                        "INSERT INTO assessment_sources(assessment_id, "
+                        "supporting_evidence_id, independence_group, case_name) "
+                        "VALUES(?,?,?,?)",
+                        (assessment_id, supporting_id, group, case_name),
+                    )
+                _audit_conn(
+                    conn, "evidence.assessed", case_name=case_name,
+                    tool_name="add_evidence_assessment",
+                    target_type="evidence", target_id=str(evidence_id).strip(),
+                    outcome=status,
+                    detail={"assessment_id": assessment_id,
+                            "policy_version": policy,
+                            "independent_groups": len(groups)},
+                )
+                return assessment_id
+    except (TypeError, ValueError, sqlite3.Error) as exc:
+        return utils.error(f"add_evidence_assessment: {exc}")
+
+
+def get_observation(observation_id: str, case: str = "default"):
+    """Return a sanitized observation dict, or None when absent in the case."""
+    case_name = _norm_case(case)
+    with _LOCK:
+        with _session() as conn:
+            row = conn.execute(
+                "SELECT observation_id, case_name, tool_name, provider, "
+                "source_key, origin, query, query_args_json, raw_output, "
+                "output_sha256, output_truncated, source_url, outcome, "
+                "sanitizer_version, observed_at, collected_at, expires_at, "
+                "created_at FROM observations WHERE observation_id=? AND case_name=?",
+                (str(observation_id).strip(), case_name),
+            ).fetchone()
+    if not row:
+        return None
+    keys = (
+        "observation_id", "case_name", "tool_name", "provider", "source_key",
+        "origin", "query", "query_args_json", "raw_output", "output_sha256",
+        "output_truncated", "source_url", "outcome", "sanitizer_version",
+        "observed_at", "collected_at", "expires_at", "created_at",
+    )
+    return dict(zip(keys, row))
+
+
+def get_entity_evidence(entity: str, case: str = "default"):
+    """Return case-scoped evidence rows for an entity, with latest status."""
+    case_name = _norm_case(case)
+    with _LOCK:
+        with _session() as conn:
+            row = _find(conn, entity, case_name)
+            if not row:
+                raise ValueError(f"entity not found in case '{case_name}': {entity}")
+            rows = conn.execute(
+                "SELECT e.evidence_id, e.claim, e.claim_kind, e.confidence, "
+                "e.confidence_rationale, e.observation_id, e.created_at "
+                "FROM evidence e JOIN entity_evidence ee "
+                "ON ee.evidence_id=e.evidence_id AND ee.case_name=e.case_name "
+                "WHERE ee.entity_id=? AND e.case_name=? ORDER BY e.created_at, e.rowid",
+                (row[0], case_name),
+            ).fetchall()
+            out = []
+            for item in rows:
+                latest = conn.execute(
+                    "SELECT status FROM evidence_assessments "
+                    "WHERE evidence_id=? AND case_name=? "
+                    "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                    (item[0], case_name),
+                ).fetchone()
+                out.append({
+                    "evidence_id": item[0], "claim": item[1],
+                    "claim_kind": item[2], "confidence": item[3],
+                    "confidence_rationale": item[4],
+                    "observation_id": item[5], "created_at": item[6],
+                    "verification_status": latest[0] if latest else "unverified",
+                })
+    return out
+
+
 def add_entity(entity_type: str, value: str, source: str = "manual",
                confidence: str = "unknown", notes: str = "",
-               case: str = "default") -> str:
+               case: str = "default", observation_id: str = "") -> str:
     """Store or update an indicator (domain, IP, email, username, onion URL,
     leak mention, hash, wallet, etc.). Safe to call repeatedly.
 
@@ -225,17 +601,31 @@ def add_entity(entity_type: str, value: str, source: str = "manual",
     MCP servers such as Robin. ``case`` selects an isolated investigation
     workspace (default is ``"default"`` for backward compatibility); the
     same type/value may exist independently in different cases.
+
+    Every call also appends an immutable provenance record. Without an
+    explicit successful tool ``observation_id`` the record is an unverified
+    assertion, never a verified finding.
     """
     try:
         etype = _norm_type(entity_type)
         evalue = _clean(value)
         case_name = _norm_case(case)
-        source = utils.redact_secrets(utils.clean_text(source)[:120]) or "manual"
-        confidence = utils.clean_text(confidence)[:32] or "unknown"
-        notes = utils.redact_secrets(utils.clean_text(notes)[:1000])
+        source = evidence.sanitize_text(source, 120).strip() or "manual"
+        confidence = evidence.sanitize_text(confidence, 32).strip() or "unknown"
+        notes = evidence.sanitize_text(notes, 1000)
         suffix = f" (case={case_name})" if case_name != "default" else ""
         with _LOCK:
             with _session() as conn:
+                _ensure_investigation(conn, case_name)
+                direct_obs = None
+                if observation_id:
+                    direct_obs = _get_observation_conn(conn, observation_id, case_name)
+                    if not direct_obs or direct_obs[5] != "tool" or direct_obs[8] not in (
+                            "success", "empty", "not_found"):
+                        raise ValueError(
+                            "observation_id must reference a successful tool "
+                            "observation in the same case"
+                        )
                 row = conn.execute(
                     "SELECT id, notes, source, confidence FROM entities "
                     "WHERE case_name = ? AND type = ? AND value = ?",
@@ -251,35 +641,90 @@ def add_entity(entity_type: str, value: str, source: str = "manual",
                         "UPDATE entities SET source=?, confidence=?, notes=? WHERE id=?",
                         (merged_source, merged_conf, merged, row[0]),
                     )
-                    return utils.redact_secrets(
-                        f"updated entity #{row[0]} [{etype}] {evalue}{suffix}")
-                cur = conn.execute(
-                    "INSERT INTO entities(type, value, source, confidence, notes, "
-                    "created_at, case_name) VALUES(?,?,?,?,?,?,?)",
-                    (etype, evalue, source, confidence, notes, _now(), case_name),
+                    entity_id = row[0]
+                    message = f"updated entity #{row[0]} [{etype}] {evalue}{suffix}"
+                else:
+                    cur = conn.execute(
+                        "INSERT INTO entities(type, value, source, confidence, notes, "
+                        "created_at, case_name) VALUES(?,?,?,?,?,?,?)",
+                        (etype, evalue, source, confidence, notes, _now(), case_name),
+                    )
+                    entity_id = cur.lastrowid
+                    message = f"added entity #{cur.lastrowid} [{etype}] {evalue}{suffix}"
+                if direct_obs is not None:
+                    ev_obs = direct_obs[0]
+                    claim_kind = "observation"
+                    ev_conf = confidence.lower() if confidence.lower() in _EVIDENCE_CONFIDENCE else "unknown"
+                else:
+                    ev_obs = _insert_observation_conn(
+                        conn, case_name, tool_name="add_entity",
+                        provider=source, source_key=source,
+                        origin="manual", outcome="asserted",
+                        query=f"{etype}:{evalue}",
+                        query_args={
+                            "entity_type": etype, "value": evalue,
+                            "source": source, "notes": notes,
+                        },
+                        raw_output=notes or f"{etype}: {evalue}",
+                    )
+                    claim_kind = "assertion"
+                    ev_conf = "unknown"
+                ev_id = _insert_evidence_conn(
+                    conn, case_name, observation_id=ev_obs,
+                    claim=f"{etype}: {evalue}", claim_kind=claim_kind,
+                    confidence=ev_conf,
+                    rationale=notes or "Recorded without independent verification",
+                    entity_ids=(entity_id,),
                 )
-                return utils.redact_secrets(
-                    f"added entity #{cur.lastrowid} [{etype}] {evalue}{suffix}")
+                _audit_conn(
+                    conn, "entity.recorded", case_name=case_name,
+                    tool_name="add_entity", target_type="entity",
+                    target_id=str(entity_id), outcome="updated" if row else "added",
+                    detail={"evidence_id": ev_id, "claim_kind": claim_kind},
+                )
+                return utils.redact_secrets(f"{message} (evidence={ev_id})")
     except (TypeError, ValueError, sqlite3.Error) as exc:
         return utils.error(f"add_entity: {exc}")
 
 
+def _claim_kind_rank(value):
+    return {
+        "unknown": 0, "hypothesis": 1, "assertion": 2,
+        "inference": 3, "observation": 4,
+    }.get(str(value or "").lower(), 0)
+
+
+def _merge_claim_kind(existing, new):
+    old = str(existing or "unknown").lower()
+    fresh = str(new or "unknown").lower()
+    return fresh if _claim_kind_rank(fresh) > _claim_kind_rank(old) else old
+
+
 def link_entities(source: str, target: str, relation: str, notes: str = "",
-                  case: str = "default") -> str:
+                  case: str = "default", provenance: str = "",
+                  confidence: str = "unknown",
+                  observation_id: str = "") -> str:
     """Create a directed edge between two stored entities in one case.
 
     ``source``/``target`` accept an entity id (`12`), a `type:value` pair, or a
     unique value. Both entities must exist in the same investigation case
-    (call ``add_entity`` first).
+    (call ``add_entity`` first). Every call appends evidence for the edge;
+    without an explicit successful tool ``observation_id`` it is recorded as
+    an unverified assertion.
     """
     try:
-        relation = utils.clean_text(relation)[:120]
+        relation = utils.clean_text(evidence.sanitize_text(relation, 120))
         if not relation:
             raise ValueError("relation must not be empty")
-        notes = utils.redact_secrets(utils.clean_text(notes)[:1000])
+        notes = evidence.sanitize_text(notes, 1000)
+        prov = evidence.sanitize_text(provenance, 120).strip()
+        if str(confidence).strip().lower() not in _EVIDENCE_CONFIDENCE:
+            raise ValueError("confidence must be one of: unknown, low, medium, high")
+        conf = str(confidence).strip().lower()
         case_name = _norm_case(case)
         with _LOCK:
             with _session() as conn:
+                _ensure_investigation(conn, case_name)
                 src = _find(conn, source, case_name)
                 dst = _find(conn, target, case_name)
                 if not src:
@@ -288,18 +733,87 @@ def link_entities(source: str, target: str, relation: str, notes: str = "",
                     raise ValueError(f"target entity not found: {target}")
                 if src[0] == dst[0]:
                     raise ValueError("refusing to link an entity to itself")
-                cur = conn.execute(
-                    "INSERT OR IGNORE INTO links(src_id, dst_id, relation, notes, created_at) "
-                    "VALUES(?,?,?,?,?)",
-                    (src[0], dst[0], relation, notes, _now()),
+                direct_obs = None
+                if observation_id:
+                    direct_obs = _get_observation_conn(conn, observation_id, case_name)
+                    if not direct_obs or direct_obs[5] != "tool" or direct_obs[8] not in (
+                            "success", "empty", "not_found"):
+                        raise ValueError(
+                            "observation_id must reference a successful tool "
+                            "observation in the same case"
+                        )
+                existing = conn.execute(
+                    "SELECT id, source, confidence, claim_kind, confidence_rationale "
+                    "FROM links WHERE src_id=? AND dst_id=? AND relation=?",
+                    (src[0], dst[0], relation),
+                ).fetchone()
+                if direct_obs is not None:
+                    ev_obs = direct_obs[0]
+                    claim_kind = "observation"
+                    source_name = prov or "observed"
+                    ev_conf = conf
+                else:
+                    ev_obs = _insert_observation_conn(
+                        conn, case_name, tool_name="link_entities",
+                        provider=prov, source_key=prov or "manual",
+                        origin="manual", outcome="asserted",
+                        query=f"{src[2]} --{relation}--> {dst[2]}",
+                        query_args={
+                            "source": source, "target": target,
+                            "relation": relation, "notes": notes,
+                            "provenance": prov,
+                        },
+                        raw_output=notes or f"{src[2]} {relation} {dst[2]}",
+                    )
+                    claim_kind = "assertion"
+                    source_name = prov or "manual"
+                    ev_conf = "unknown"
+                if existing:
+                    link_id = existing[0]
+                    merged_source = _merge_sources(existing[1], source_name)
+                    merged_conf = _stronger_confidence(existing[2], ev_conf)
+                    merged_kind = _merge_claim_kind(existing[3], claim_kind)
+                    rationale = existing[4] or notes
+                    conn.execute(
+                        "UPDATE links SET source=?, confidence=?, claim_kind=?, "
+                        "confidence_rationale=? WHERE id=?",
+                        (merged_source, merged_conf, merged_kind, rationale, link_id),
+                    )
+                    duplicate = True
+                else:
+                    cur = conn.execute(
+                        "INSERT INTO links(src_id, dst_id, relation, notes, created_at, "
+                        "case_name, source, confidence, claim_kind, confidence_rationale) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        (
+                            src[0], dst[0], relation, notes, _now(), case_name,
+                            source_name, ev_conf, claim_kind, notes,
+                        ),
+                    )
+                    link_id = cur.lastrowid
+                    duplicate = False
+                ev_id = _insert_evidence_conn(
+                    conn, case_name, observation_id=ev_obs,
+                    claim=f"{src[2]} {relation} {dst[2]}",
+                    claim_kind=claim_kind, confidence=ev_conf,
+                    rationale=notes or "Relationship recorded without independent verification",
+                    link_ids=(link_id,),
                 )
-                if not cur.rowcount:
+                _audit_conn(
+                    conn, "link.recorded", case_name=case_name,
+                    tool_name="link_entities", target_type="link",
+                    target_id=str(link_id),
+                    outcome="duplicate" if duplicate else "created",
+                    detail={"evidence_id": ev_id, "claim_kind": claim_kind},
+                )
+                if duplicate:
                     return utils.redact_secrets(
-                        f"relationship already exists: #{src[0]} --{relation}--> #{dst[0]}"
+                        f"relationship already exists: #{src[0]} --{relation}--> "
+                        f"#{dst[0]} (evidence={ev_id})"
                     )
                 return utils.redact_secrets(
                     f"linked #{src[0]} [{src[1]}] {src[2]} "
-                    f"--{relation}--> #{dst[0]} [{dst[1]}] {dst[2]}"
+                    f"--{relation}--> #{dst[0]} [{dst[1]}] {dst[2]} (evidence={ev_id})"
                 )
     except (TypeError, ValueError, sqlite3.Error) as exc:
         return utils.error(f"link_entities: {exc}")
@@ -452,14 +966,21 @@ def generate_report(title: str = "Starling Investigation", limit: int = 500,
             "separate from external dark-web findings but are correlated here._",
             "",
         ]
-        content = utils.redact_secrets("\n".join(lines))
+        content = evidence.sanitize_text("\n".join(lines))
 
         os.makedirs(REPORT_DIR, exist_ok=True)
+        utils.secure_dir(REPORT_DIR, 0o700)
         path = os.path.join(
             REPORT_DIR, f"starling_{stamp.strftime('%Y%m%d_%H%M%S_%f')[:-3]}.md"
         )
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write(content)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(content)
+                fh.flush()
+                os.fsync(fh.fileno())
+        finally:
+            utils.secure_file(path, 0o600)
         preview = utils.truncate(content, 3000)
         return utils.finalize(f"Report written: {path}\n\n{preview}")
     except (TypeError, ValueError, OSError, sqlite3.Error) as exc:
