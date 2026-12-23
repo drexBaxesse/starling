@@ -1111,6 +1111,125 @@ def _mermaid_safe(text):
     return re.sub(r"\s+", " ", cleaned).strip()[:200]
 
 
+def _encode_json(value, *, compact=False):
+    """Serialize *value* as valid, UTF-8-transport-safe JSON text."""
+    kwargs = {"ensure_ascii": False}
+    if compact:
+        kwargs["separators"] = (",", ":")
+    else:
+        kwargs["indent"] = 2
+    text = json.dumps(value, **kwargs)
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        # Lone surrogates (possible in legacy rows) cannot cross stdio as raw
+        # UTF-8; escaping keeps the document valid JSON and parseable.
+        kwargs["ensure_ascii"] = True
+        text = json.dumps(value, **kwargs)
+    return text
+
+
+def _export_graph_json(payload):
+    """Return valid JSON for a graph, truncating structurally when too big.
+
+    ``utils.finalize`` is deliberately not used here: its whitespace cleanup
+    and mid-string truncation can corrupt JSON. Values are still sanitized
+    (including configured-secret redaction) before serialization. Oversized
+    output switches to a compact envelope listing retained nodes/edges and
+    explicit totals/omissions, always within ``utils.MAX_CHARS``.
+    """
+    try:
+        limit = int(getattr(utils, "MAX_CHARS", 3500))
+    except (TypeError, ValueError):
+        limit = 3500
+    limit = max(2, limit)
+    try:
+        safe = evidence.sanitize_data(payload)
+    except Exception as exc:  # noqa: BLE001 - fail closed as tool error text
+        return utils.error(f"export_graph: {exc}")
+    full = _encode_json(safe)
+    if len(full) <= limit:
+        return full
+
+    nodes = list(safe.get("nodes") or [])
+    edges = list(safe.get("edges") or [])
+    base = {
+        "case": safe.get("case", "default"),
+        "format": "json",
+        "truncated": True,
+        "node_count": len(nodes),
+        "edge_count": len(edges),
+        "omitted_nodes": len(nodes),
+        "omitted_edges": len(edges),
+        "nodes": [],
+        "edges": [],
+    }
+
+    def envelope(selected_nodes, selected_edges):
+        body = dict(base)
+        body["nodes"] = selected_nodes
+        body["edges"] = selected_edges
+        body["omitted_nodes"] = len(nodes) - len(selected_nodes)
+        body["omitted_edges"] = len(edges) - len(selected_edges)
+        return _encode_json(body, compact=True)
+
+    if len(envelope([], [])) > limit:
+        for fallback in (
+            {"case": base["case"], "format": "json", "truncated": True,
+             "node_count": len(nodes), "edge_count": len(edges)},
+            {"truncated": True},
+            {},
+        ):
+            text = _encode_json(fallback, compact=True)
+            if len(text) <= limit:
+                return text
+        return "{}"
+
+    # Binary-search the largest node prefix that fits with no edges (adding a
+    # node always grows output more than the omitted-node digits can shrink).
+    lo, hi, best = 0, len(nodes), 0
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if len(envelope(nodes[:mid], [])) <= limit:
+            best = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    while best < len(nodes) and len(envelope(nodes[:best + 1], [])) <= limit:
+        best += 1
+    while best > 0 and len(envelope(nodes[:best], [])) > limit:
+        best -= 1
+    selected_nodes = nodes[:best]
+    selected_ids = {node.get("id") for node in selected_nodes}
+    eligible_edges = [
+        edge for edge in edges
+        if edge.get("source_id") in selected_ids
+        and edge.get("target_id") in selected_ids
+    ]
+
+    lo, hi, best_edge = 0, len(eligible_edges), 0
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if len(envelope(selected_nodes, eligible_edges[:mid])) <= limit:
+            best_edge = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    while (best_edge < len(eligible_edges)
+           and len(envelope(selected_nodes,
+                            eligible_edges[:best_edge + 1])) <= limit):
+        best_edge += 1
+    while (best_edge > 0
+           and len(envelope(selected_nodes,
+                            eligible_edges[:best_edge])) > limit):
+        best_edge -= 1
+    result = envelope(selected_nodes, eligible_edges[:best_edge])
+    if len(result) > limit:  # defensive; never slice a JSON document
+        empty = envelope([], [])
+        return empty if len(empty) <= limit else "{}"
+    return result
+
+
 def export_graph(format: str = "mermaid", case: str = "default") -> str:
     """Export a case's graph as a Mermaid ``graph TD`` diagram or as JSON.
 
@@ -1159,7 +1278,7 @@ def export_graph(format: str = "mermaid", case: str = "default") -> str:
     if fmt == "json":
         payload = {"case": case_name, "format": "json",
                    "nodes": nodes, "edges": edges}
-        return utils.finalize(json.dumps(payload, indent=2, ensure_ascii=False))
+        return _export_graph_json(payload)
     lines = ["graph TD"]
     if not nodes:
         lines.append(f'    empty["No entities in case {_mermaid_safe(case_name)}"]')

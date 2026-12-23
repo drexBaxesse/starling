@@ -591,13 +591,102 @@ def cap_list(items, limit=DEFAULT_LIST_CAP):
     return items[: max(0, int(limit))]
 
 
-def fmt_json(value, limit=None):
-    """Pretty-print JSON, then sanitize/truncate it for an LLM context."""
+_SENSITIVE_JSON_KEY = re.compile(
+    r"(?i)^(?:authorization|proxy[-_]?authorization|cookie|set[-_]?cookie|"
+    r"x[-_]?api[-_]?key|hibp[-_]?api[-_]?key|x[-_]?functions[-_]?key|"
+    r"api[-_]?key|apikey|key|access[-_]?token|refresh[-_]?token|"
+    r"id[-_]?token|auth[-_]?token|token|password|passwd|pwd|secret|"
+    r"client[-_]?secret|credential|credentials|session|session[-_]?id|"
+    r"sessid|jwt|bearer|private[-_]?key|signature|sig|"
+    r".*_(?:key|secret|token|password|passwd|cookie|credential|session)"
+    r")$"
+)
+
+
+def _json_redact(value, depth=0):
+    """Copy a JSON-compatible value with secret strings scrubbed."""
+    if depth > 40:
+        return "[TRUNCATED_DEPTH]"
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, float):
+        if value != value or value in (float("inf"), float("-inf")):
+            return str(value)
+        return value
+    if isinstance(value, str):
+        return redact_secrets(value)
+    if isinstance(value, dict):
+        out = {}
+        for key, item in value.items():
+            safe_key = redact_secrets(str(key))
+            out[safe_key] = (
+                "[REDACTED]"
+                if _SENSITIVE_JSON_KEY.match(str(key).strip())
+                else _json_redact(item, depth + 1)
+            )
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_json_redact(item, depth + 1) for item in value]
+    return redact_secrets(str(value))
+
+
+def _json_dump(value, *, indent=None):
+    kwargs = {"ensure_ascii": False, "default": str}
+    if indent is None:
+        kwargs["separators"] = (",", ":")
+    else:
+        kwargs["indent"] = indent
     try:
-        text = json.dumps(value, indent=2, ensure_ascii=False, default=str)
+        text = json.dumps(value, **kwargs)
+        text.encode("utf-8")
+    except (TypeError, ValueError, UnicodeEncodeError):
+        kwargs["ensure_ascii"] = True
+        text = json.dumps(value, **kwargs)
+    return redact_secrets(text)
+
+
+def fmt_json(value, limit=None):
+    """Serialize valid JSON, sanitizing secrets and capping its size safely.
+
+    Unlike generic text truncation this never cuts a JSON document in half:
+    when pretty output is too large it first tries compact encoding, then a
+    compact ``{"truncated": true, "original_chars": ..., "preview": ...}``
+    envelope whose preview is a properly escaped string prefix.
+    """
+    try:
+        cap = max(2, int(MAX_CHARS if limit is None else limit))
     except (TypeError, ValueError):
-        text = str(value)
-    return truncate(redact_secrets(clean_text(text)), limit)
+        cap = max(2, MAX_CHARS)
+    safe = _json_redact(value)
+    pretty = _json_dump(safe, indent=2)
+    if len(pretty) <= cap:
+        return pretty
+    compact = _json_dump(safe)
+    if len(compact) <= cap:
+        return compact
+
+    def envelope(prefix):
+        return _json_dump({
+            "truncated": True,
+            "original_chars": len(pretty),
+            "preview": prefix,
+        })
+
+    if len(envelope("")) > cap:
+        for fallback in ({"truncated": True}, {}):
+            text = _json_dump(fallback)
+            if len(text) <= cap:
+                return text
+        return "{}"
+    lo, hi, best = 0, len(compact), 0
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if len(envelope(compact[:mid])) <= cap:
+            best = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return envelope(compact[:best])
 
 
 def section(title, body=""):

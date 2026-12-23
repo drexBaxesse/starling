@@ -966,3 +966,157 @@ class DispatchAuditTests(unittest.TestCase):
         self.assertNotIn(DISPATCH_SECRET, blob)
         self.assertNotIn("abc123token", blob)
         self.assertIn("[REDACTED]", blob)
+
+
+# --------------------------------------------------------------------------- #
+# Stage 4: bounded structured JSON export
+# --------------------------------------------------------------------------- #
+class JsonExportTests(unittest.TestCase):
+    def setUp(self):
+        import correlation
+        self.correlation = correlation
+        self.tmp = tempfile.mkdtemp(prefix="starling-p1b-json-")
+        self._old_db = correlation.DB_PATH
+        self._old_max = utils.MAX_CHARS
+        correlation.DB_PATH = os.path.join(self.tmp, "entities.db")
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        self.correlation.DB_PATH = self._old_db
+        utils.MAX_CHARS = self._old_max
+
+    def test_json_export_preserves_unicode_escapes_and_quotes(self):
+        value = 'münchen.例子.テスト-"quoted"\\slash'
+        added = self.correlation.add_entity(
+            "domain", value, source="crt.sh", confidence="high",
+            case="json-case")
+        self.assertIn("added entity", added)
+        self.correlation.add_entity(
+            "ip", "8.8.8.8", source="dns_lookup", confidence="medium",
+            case="json-case")
+        self.correlation.link_entities(
+            f"domain:{value}", "ip:8.8.8.8", "resolves-to", case="json-case")
+
+        raw = self.correlation.export_graph(format="json", case="json-case")
+        self.assertNotIn("... [truncated]", raw)
+        self.assertIn("例子", raw)  # ensure_ascii=False keeps readable Unicode
+        payload = json.loads(raw)
+        self.assertNotIn("truncated", payload)
+        self.assertEqual(payload["case"], "json-case")
+        self.assertEqual(len(payload["nodes"]), 2)
+        self.assertEqual(len(payload["edges"]), 1)
+        self.assertIn(value, [node["value"] for node in payload["nodes"]])
+        self.assertEqual(payload["edges"][0]["relation"], "resolves-to")
+
+    def test_oversized_json_is_valid_bounded_envelope_at_any_limit(self):
+        case = "big-json-case"
+        nodes_total = 24
+        for i in range(nodes_total):
+            added = self.correlation.add_entity(
+                "domain", f"node-{i:02d}-例子.example", source="probe",
+                confidence="high", case=case)
+            self.assertIn("added entity", added)
+        edges_total = 0
+        for i in range(nodes_total - 1):
+            linked = self.correlation.link_entities(
+                f"domain:node-{i:02d}-例子.example",
+                f"domain:node-{i + 1:02d}-例子.example",
+                f"rel-{i:02d}", case=case)
+            self.assertIn("linked", linked)
+            edges_total += 1
+
+        utils.MAX_CHARS = 1_000_000
+        full_raw = self.correlation.export_graph(format="json", case=case)
+        full_payload = json.loads(full_raw)
+        self.assertEqual(len(full_payload["nodes"]), nodes_total)
+        self.assertEqual(len(full_payload["edges"]), edges_total)
+        self.assertGreater(len(full_raw), 1000)
+
+        for limit in (2, 3, 10, 60, 200, 600, 1100, len(full_raw) - 1):
+            utils.MAX_CHARS = limit
+            raw = self.correlation.export_graph(format="json", case=case)
+            with self.subTest(limit=limit):
+                self.assertLessEqual(len(raw), limit)
+                self.assertNotIn("... [truncated]", raw)
+                payload = json.loads(raw)  # must never be mid-document JSON
+                if raw == "{}":
+                    continue
+                if "node_count" not in payload:
+                    self.assertTrue(payload.get("truncated"))
+                    continue
+                self.assertEqual(payload["case"], case)
+                if limit < len(full_raw):
+                    self.assertTrue(payload.get("truncated"))
+                    self.assertEqual(payload["node_count"], nodes_total)
+                    self.assertEqual(payload["edge_count"], edges_total)
+                    selected_ids = {n["id"] for n in payload["nodes"]}
+                    self.assertEqual(
+                        len(payload["nodes"]) + payload["omitted_nodes"],
+                        nodes_total)
+                    self.assertEqual(
+                        len(payload["edges"]) + payload["omitted_edges"],
+                        edges_total)
+                    for edge in payload["edges"]:
+                        self.assertIn(edge["source_id"], selected_ids)
+                        self.assertIn(edge["target_id"], selected_ids)
+                    # Selected nodes are an ordered prefix of the graph.
+                    all_ids = [node["id"] for node in full_payload["nodes"]]
+                    self.assertEqual(selected_ids, set(all_ids[:len(selected_ids)]))
+
+    def test_json_truncation_can_keep_all_nodes_and_some_edges(self):
+        case = "edge-heavy"
+        self.correlation.add_entity("domain", "alpha.example", case=case)
+        self.correlation.add_entity("domain", "omega.example", case=case)
+        edges_total = 30
+        for i in range(edges_total):
+            relation = f"rel-{i:02d}-" + ("r" * 40)
+            linked = self.correlation.link_entities(
+                "domain:alpha.example", "domain:omega.example",
+                relation, case=case)
+            self.assertIn("linked", linked)
+        utils.MAX_CHARS = 1_000_000
+        full_raw = self.correlation.export_graph(format="json", case=case)
+        utils.MAX_CHARS = max(500, len(full_raw) // 2)
+        raw = self.correlation.export_graph(format="json", case=case)
+        self.assertLessEqual(len(raw), utils.MAX_CHARS)
+        payload = json.loads(raw)
+        self.assertTrue(payload["truncated"])
+        self.assertEqual(payload["node_count"], 2)
+        self.assertEqual(payload["omitted_nodes"], 0)
+        self.assertEqual(len(payload["nodes"]), 2)
+        self.assertEqual(payload["edge_count"], edges_total)
+        self.assertGreater(payload["omitted_edges"], 0)
+        self.assertGreater(len(payload["edges"]), 0)
+        self.assertEqual(
+            len(payload["edges"]) + payload["omitted_edges"], edges_total)
+
+
+    def test_utils_fmt_json_is_always_valid_and_bounded(self):
+        value = {
+            "name": "例子 \"quoted\"",
+            "items": [f"item-{i}" for i in range(40)],
+        }
+        pretty = utils.fmt_json(value, limit=10000)
+        self.assertEqual(json.loads(pretty), value)
+        for limit in (2, 5, 40, 120, 400):
+            raw = utils.fmt_json(value, limit=limit)
+            self.assertLessEqual(len(raw), limit)
+            parsed = json.loads(raw)  # never mid-document JSON
+            if limit >= 120:
+                self.assertTrue(parsed.get("truncated"))
+                self.assertIsInstance(parsed.get("preview"), str)
+        # Secret values are scrubbed even in the preview envelope.
+        old = os.environ.get("STARLING_SHODAN_KEY")
+        self.addCleanup(
+            lambda: os.environ.pop("STARLING_SHODAN_KEY", None)
+            if old is None else os.environ.__setitem__(
+                "STARLING_SHODAN_KEY", old))
+        os.environ["STARLING_SHODAN_KEY"] = "fmt-json-secret-991"
+        raw = utils.fmt_json({"v": "fmt-json-secret-991" + "x" * 300}, limit=100)
+        self.assertNotIn("fmt-json-secret-991", raw)
+        self.assertIn("[REDACTED]", raw)
+        self.assertEqual(len(raw), 100)
+        json.loads(raw)  # still valid even when the secret was truncated
+        sensitive = json.loads(utils.fmt_json(
+            {"connection": {"api_key": "arbitrary-hidden-value"}}, limit=10000))
+        self.assertEqual(sensitive["connection"]["api_key"], "[REDACTED]")
