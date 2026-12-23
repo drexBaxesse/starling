@@ -304,7 +304,12 @@ def username_search(username: str) -> str:
                 f"username probe incomplete for '{name}': {len(failures)} of "
                 f"{len(PROBE_SITES)} site(s) failed transiently ({sample})"
             )
-        return {"method": "http probe", "found": hits, "checked": checked}
+        return {
+            "method": "http probe",
+            "found": hits,
+            "checked": checked,
+            "failed": len(failures),
+        }
 
     try:
         data, hit = cache.cached(key, 43200, produce)
@@ -319,6 +324,11 @@ def username_search(username: str) -> str:
         return f"no profile found for '{name}' across {scope} ({method}){suffix}"
     lines = [f"profiles for '{name}': {len(found)} page(s) via {method}{suffix}"]
     lines += [f"- {item}" for item in utils.cap_list(found, 80)]
+    failed = data.get("failed") or 0
+    if failed:
+        total = (data.get("checked") or 0) + failed
+        lines.append(f"- note: {failed} of {total} site(s) failed transiently; "
+                     "coverage incomplete")
     lines.append("- note: a handle page is not proof of identity; only signed "
                  "proofs or official links attribute an account to a person")
     return utils.finalize("\n".join(lines))

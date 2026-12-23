@@ -547,8 +547,6 @@ def domain_permutations(domain: str, max_checks: int = 25) -> str:
     if data.get("errors"):
         lines.append(f"- note: {data['errors']} candidate(s) could not be checked "
                      "due to transient DNS errors")
-    if data.get("errors"):
-        lines.append(f"- note: {data['errors']} check(s) unverified due to DNS errors")
     return utils.finalize("\n".join(lines))
 
 

@@ -8,10 +8,8 @@ truncated before being returned.
 """
 
 import html
-import ipaddress
 import os
 import re
-import socket
 from urllib.parse import quote, urljoin, urlparse
 
 import cache
@@ -24,7 +22,6 @@ except ImportError:  # pragma: no cover
     httpx = None  # type: ignore[assignment]
 
 UA = "Mozilla/5.0 (compatible; starling/0.1; +clearnet-osint-mcp)"
-_BLOCKED_HOSTS = {"localhost", "localhost.localdomain", "metadata.google.internal"}
 
 INTERESTING_HEADERS = [
     "server", "x-powered-by", "via", "x-generator", "x-aspnet-version",
@@ -33,62 +30,24 @@ INTERESTING_HEADERS = [
 ]
 
 
-def _nonpublic_reason(addr):
-    """Return a refusal reason when *addr* is not a public unicast address."""
-    if (addr.is_private or addr.is_loopback or addr.is_link_local
-            or addr.is_reserved or addr.is_multicast or addr.is_unspecified):
-        return f"refusing to fetch non-public address {addr}"
-    if addr.version == 4 and addr in ipaddress.ip_network("100.64.0.0/10"):
-        return f"refusing to fetch carrier-grade NAT address {addr}"
-    return ""
-
-
-def _check_host(host):
-    """Reject literal, legacy-encoded and resolving private hosts (SSRF guard)."""
-    candidates = []
-    try:
-        candidates.append(ipaddress.ip_address(host))
-    except ValueError:
-        try:  # legacy forms: 2130706433, 0x7f000001, 0177.0.0.1, 127.1
-            candidates.append(ipaddress.ip_address(socket.inet_aton(host)))
-        except OSError:
-            pass
-    if not candidates and os.environ.get("STARLING_SSRF_RESOLVE", "1") != "0":
-        try:
-            infos = socket.getaddrinfo(host, None)
-        except OSError:
-            infos = []
-        for info in infos:
-            raw = str(info[4][0]).split("%", 1)[0]
-            try:
-                candidates.append(ipaddress.ip_address(raw))
-            except ValueError:
-                continue
-    for addr in candidates:
-        reason = _nonpublic_reason(addr)
-        if reason:
-            raise ValueError(reason)
-
-
 def _url(value):
-    """Validate an absolute http(s) URL and reject private/link-local targets."""
+    """Validate an absolute http(s) URL and reject private/link-local targets.
+
+    Delegates URL/host policy to :mod:`netguard` so the preflight and pinned
+    transport checks cannot drift.
+    """
     text = str(value or "").strip()
     if not text:
         raise ValueError("url must not be empty")
     if "://" not in text:
         text = "https://" + text
-    parsed = urlparse(text)
-    if parsed.scheme not in ("http", "https"):
-        raise ValueError(f"unsupported scheme {parsed.scheme!r}; use http or https")
-    host = (parsed.hostname or "").lower()
-    if not host:
-        raise ValueError(f"invalid URL (no host): {value!r}")
-    if parsed.username or parsed.password:
-        raise ValueError("refusing URL with embedded credentials")
-    if host in _BLOCKED_HOSTS or host.endswith(".local") or host.endswith(".internal"):
-        raise ValueError(f"refusing to fetch internal host {host!r}")
-    _check_host(host)
-    return text
+    target = netguard.validate_url(text)
+    if os.environ.get("STARLING_SSRF_RESOLVE", "1") != "0":
+        try:
+            netguard.validate_resolved_host(urlparse(target).hostname or "")
+        except OSError:
+            pass  # resolution failures are handled by the pinned transport
+    return target
 
 
 def _client(timeout=20, max_bytes=400_000):

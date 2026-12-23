@@ -43,6 +43,8 @@ from pathlib import Path
 
 ROOT_DEFAULT = Path(__file__).resolve().parent.parent
 SELF_NAME = "security_check.py"
+BASELINE_DEFAULT = Path(__file__).resolve().with_name(
+    "security_check_baseline.json")
 SKIP_DIRS = {".venv", ".git", "__pycache__", "data", "reports"}
 CODE_SUFFIXES = {".py", ".sh", ".ps1", ".toml", ".yml", ".yaml"}
 PLACEHOLDER_MARKERS = (
@@ -81,12 +83,18 @@ class Finding:
         self.path = path
         self.line = line
         self.message = message
+        self.baselined = False
+        self.baseline_justification = ""
 
     def as_dict(self):
-        return {
+        data = {
             "severity": self.severity, "category": self.category,
             "file": self.path, "line": self.line, "message": self.message,
+            "baselined": bool(self.baselined),
         }
+        if self.baselined:
+            data["baseline_justification"] = self.baseline_justification
+        return data
 
 
 def _is_placeholder(text):
@@ -390,22 +398,107 @@ def run_checks(root):
     return findings
 
 
-def render_markdown(findings, root):
-    fails = [f for f in findings if f.severity == "FAIL"]
-    warns = [f for f in findings if f.severity == "WARN"]
+def load_baseline(path):
+    """Load an explicit approved-warning baseline (exact file/line/message)."""
+    path = Path(path)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise ValueError(f"cannot read baseline {path}: {exc}") from exc
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"baseline {path} is not valid JSON: {exc}") from exc
+    if (not isinstance(data, dict) or data.get("version") != 1
+            or not isinstance(data.get("approved_findings"), list)):
+        raise ValueError(
+            "baseline must be an object with version=1 and approved_findings list")
+    entries, seen = [], set()
+    required = ("category", "path", "line", "message", "justification")
+    for index, item in enumerate(data["approved_findings"], 1):
+        if not isinstance(item, dict):
+            raise ValueError(f"baseline entry {index} must be an object")
+        missing = [key for key in required if key not in item]
+        if missing:
+            raise ValueError(
+                f"baseline entry {index} missing field(s): {', '.join(missing)}")
+        if not isinstance(item["line"], int) or isinstance(item["line"], bool):
+            raise ValueError(f"baseline entry {index} line must be an integer")
+        for key in ("category", "path", "message", "justification"):
+            if not isinstance(item[key], str) or not item[key].strip():
+                raise ValueError(
+                    f"baseline entry {index} {key} must be a non-empty string")
+        normalized = {
+            "category": item["category"],
+            "path": item["path"],
+            "line": item["line"],
+            "message": item["message"],
+            "justification": item["justification"].strip(),
+        }
+        key = (normalized["category"], normalized["path"],
+               normalized["line"], normalized["message"])
+        if key in seen:
+            raise ValueError(f"baseline entry {index} duplicates an earlier entry")
+        seen.add(key)
+        entries.append(normalized)
+    return entries
+
+
+def _baseline_key(finding):
+    return (finding.category, finding.path, int(finding.line), finding.message)
+
+
+def apply_baseline(findings, entries):
+    """Mark exact approved WARN matches; return (active, baselined, unused)."""
+    by_key = {
+        (entry["category"], entry["path"], entry["line"], entry["message"]): index
+        for index, entry in enumerate(entries)
+    }
+    used = set()
+    active, baselined = [], []
+    for finding in findings:
+        index = by_key.get(_baseline_key(finding))
+        if finding.severity == "WARN" and index is not None and index not in used:
+            finding.baselined = True
+            finding.baseline_justification = entries[index]["justification"]
+            used.add(index)
+            baselined.append(finding)
+        else:
+            active.append(finding)
+    unused = [entry for index, entry in enumerate(entries) if index not in used]
+    return active, baselined, unused
+
+
+def _unused_baseline_findings(unused, baseline_path, root):
+    try:
+        rel = str(Path(baseline_path).resolve().relative_to(Path(root).resolve()))
+    except ValueError:
+        rel = str(baseline_path)
+    findings = []
+    for entry in unused:
+        findings.append(Finding(
+            "WARN", "security-baseline", rel, int(entry["line"]),
+            "approved baseline entry no longer matches any current warning: "
+            f"{entry['category']} {entry['path']}:{entry['line']}"))
+    return findings
+
+
+def render_markdown(findings, root, baselined_count=0):
+    fails = [f for f in findings if f.severity == "FAIL" and not f.baselined]
+    warns = [f for f in findings if f.severity == "WARN" and not f.baselined]
     lines = [
         "# Starling security self-audit",
         "",
         f"- root: `{root}`",
         f"- result: **{'FAIL' if fails else 'PASS'}** "
-        f"({len(fails)} fail, {len(warns)} warn)",
+        f"({len(fails)} fail, {len(warns)} warn, "
+        f"{baselined_count} approved baseline)",
         "",
     ]
     if not findings:
         lines.append("No findings.")
     for finding in findings:
+        tag = "APPROVED-BASELINE" if finding.baselined else finding.severity
         lines.append(
-            f"- [{finding.severity}] `{finding.category}` "
+            f"- [{tag}] `{finding.category}` "
             f"`{finding.path}:{finding.line}` — {finding.message}")
     lines += [
         "",
@@ -422,31 +515,57 @@ def main(argv=None):
                         help="repository root to scan (default: parent of scripts/)")
     parser.add_argument("--out-dir", default=".",
                         help="directory for security-report.md/.json (default: cwd)")
+    parser.add_argument("--baseline", default=str(BASELINE_DEFAULT),
+                        help="approved-warning baseline JSON "
+                             "(default: scripts/security_check_baseline.json)")
     parser.add_argument("--strict", action="store_true",
-                        help="treat warnings as failures")
+                        help="treat unapproved warnings as failures")
     args = parser.parse_args(argv)
     root = Path(args.root).resolve()
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    try:
+        entries = load_baseline(args.baseline)
+    except ValueError as exc:
+        print(f"security_check: FAIL ({exc})", file=sys.stderr)
+        return 2
     findings = run_checks(root)
-    fails = [f for f in findings if f.severity == "FAIL"]
-    warns = [f for f in findings if f.severity == "WARN"]
+    active, baselined, unused = apply_baseline(findings, entries)
+    active.extend(_unused_baseline_findings(unused, args.baseline, root))
+    order = {"FAIL": 0, "WARN": 1}
+    active.sort(key=lambda f: (order.get(f.severity, 2), f.path, f.line))
+    all_findings = sorted(
+        active + baselined,
+        key=lambda f: (1 if f.baselined else 0,
+                       order.get(f.severity, 2), f.path, f.line))
+    fails = [f for f in active if f.severity == "FAIL"]
+    warns = [f for f in active if f.severity == "WARN"]
 
     (out_dir / "security-report.json").write_text(json.dumps({
         "root": str(root),
         "result": "FAIL" if fails else "PASS",
         "failures": len(fails), "warnings": len(warns),
-        "findings": [f.as_dict() for f in findings],
+        "baselined_warnings": len(baselined),
+        "baseline": {
+            "path": str(args.baseline),
+            "entries": len(entries),
+            "matched": len(baselined),
+            "unused": len(unused),
+        },
+        "findings": [f.as_dict() for f in all_findings],
     }, indent=2) + "\n", encoding="utf-8")
     (out_dir / "security-report.md").write_text(
-        render_markdown(findings, root), encoding="utf-8")
+        render_markdown(all_findings, root, baselined_count=len(baselined)),
+        encoding="utf-8")
 
-    for finding in findings:
-        print(f"[{finding.severity}] {finding.category} "
+    for finding in all_findings:
+        tag = "APPROVED-BASELINE" if finding.baselined else finding.severity
+        print(f"[{tag}] {finding.category} "
               f"{finding.path}:{finding.line} — {finding.message}")
     print(f"security_check: {'FAIL' if fails else 'PASS'} "
-          f"({len(fails)} fail, {len(warns)} warn); "
+          f"({len(fails)} fail, {len(warns)} warn, "
+          f"{len(baselined)} approved baseline); "
           f"reports in {out_dir}/security-report.{{md,json}}")
     if fails or (args.strict and warns):
         return 1

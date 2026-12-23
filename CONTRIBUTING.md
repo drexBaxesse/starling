@@ -19,7 +19,7 @@ No API keys are needed for development or testing.
 
 ```bash
 .venv/bin/python -m unittest discover -s tests -v   # offline suite
-.venv/bin/python scripts/security_check.py          # static audit (exit 0)
+.venv/bin/python scripts/security_check.py --strict # static audit (exit 0 with approved baseline)
 .venv/bin/python scripts/verify_clients.py          # live stdio smoke check
 .venv/bin/ruff check .
 .venv/bin/mypy

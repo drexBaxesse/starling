@@ -632,7 +632,10 @@ investigation isolation and concurrent writes. Phase 1B/1C adds transient
 negative-evidence caching regressions, `netguard` validation/pinning/TLS/
 redirect/byte-cap tests, SDK↔raw JSON-RPC dispatch/redaction/audit parity,
 bounded valid-JSON export tests (oversized/Unicode/tiny limits), and the
-DMARC `aspf` regression.
+DMARC `aspf` regression. Phase 2.0 adds regression coverage for permutation
+transient-note deduplication, partial `username_search` failure disclosure,
+`netguard` DNS-error mapping, unified `web_osint` URL policy and strict
+security-check baseline matching (new warnings and stale entries fail).
 
 ## Verification & Self-Audit
 
@@ -646,11 +649,14 @@ of this.
   written to the Actions **step summary** of each matrix job).
 - **Security scan** (`security-scan.yml`): AgentAvow MCP scan
   (`fail_on: do_not_connect`, comments on PRs) **plus** the stdlib fallback
-  `scripts/security_check.py`, gated with no `continue-on-error`; its
-  Markdown/JSON report uploads as a workflow artifact named
+  `scripts/security_check.py --strict`, gated with no `continue-on-error`;
+  its Markdown/JSON report uploads as a workflow artifact named
   `security-report-<commit-sha>` on every run — open the run's **Artifacts**
-  section to inspect it. All GitHub Actions in both workflows are pinned to
-  full commit SHAs (with version comments).
+  section to inspect it. Strict mode fails on any new warning or stale
+  baseline entry; the two reviewed list-argv `subprocess-review` sites are
+  approved explicitly and exactly (file, line, message, justification) in
+  `scripts/security_check_baseline.json`. All GitHub Actions in both
+  workflows are pinned to full commit SHAs (with version comments).
 - **Client smoke check**: `scripts/verify_clients.py` launches `server.py`
   over real stdio, handshakes, lists tools, calls `starling_status`, and
   verifies rejected arguments return a redacted error without leaking a
@@ -658,8 +664,8 @@ of this.
   (`--raw` forces the JSON-RPC fallback loop).
 
 ```bash
-python -m unittest discover -s tests -v     # offline suite (149 tests)
-python scripts/security_check.py            # static audit -> security-report.{md,json}
+python -m unittest discover -s tests -v     # offline suite (154 tests)
+python scripts/security_check.py --strict   # static audit -> security-report.{md,json}
 python scripts/verify_clients.py --require-sdk  # stdio handshake + validation (SDK)
 python scripts/verify_clients.py --raw      # …via the fallback transport
 pip-audit --strict -r requirements.txt      # dependency vulnerability audit

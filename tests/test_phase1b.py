@@ -305,6 +305,53 @@ class NegativeEvidenceTests(unittest.TestCase):
         self.assertTrue(out.startswith("[error]"), out)
         self.assertEqual(cache.stats()["total"], 0)
 
+    def test_domain_permutations_emits_one_transient_note(self):
+        first_name = []
+
+        class Resolver:
+            def resolve(self, name, rtype, lifetime=None):
+                if not first_name:
+                    first_name.append(name)
+                if name == first_name[0]:
+                    return [types.SimpleNamespace(address="93.184.216.34")]
+                raise dns.exception.Timeout()
+
+        original = domain_recon.dns
+        domain_recon.dns = self._dns(Resolver)
+        try:
+            out = domain_recon.domain_permutations("example.com", max_checks=2)
+        finally:
+            domain_recon.dns = original
+        self.assertIn("could not be checked", out)
+        self.assertEqual(out.count("note:"), 1, out)
+
+    def test_username_partial_failure_disclosed_when_hit_exists(self):
+        sites = [("Alpha", "https://alpha.example/{}"),
+                 ("Beta", "https://beta.example/{}")]
+        original_sites = identity_recon.PROBE_SITES
+        original_httpx = identity_recon.httpx
+        fake = FakeHttpx(
+            lambda url: TimeoutError("probe timed out")
+            if "alpha" in url else FakeResponse(
+                200, body="<title>bob (Bob)</title> bob",
+                url="https://beta.example/bob")
+        )
+        try:
+            identity_recon.PROBE_SITES = sites
+            identity_recon.httpx = fake
+            first = identity_recon.username_search("bob")
+            second = identity_recon.username_search("bob")
+        finally:
+            identity_recon.PROBE_SITES = original_sites
+            identity_recon.httpx = original_httpx
+        self.assertFalse(first.startswith("[error]"), first)
+        self.assertIn("Beta [confirmed page]", first)
+        self.assertIn("1 of 2 site(s) failed transiently", first)
+        self.assertIn("coverage incomplete", first)
+        self.assertIn("[cached]", second)
+        self.assertIn("coverage incomplete", second)
+        self.assertEqual(len(fake.requests), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -575,6 +622,45 @@ class NetGuardTests(unittest.TestCase):
         with self.assertRaises(httpcore.ConnectError):
             backend.connect_tcp("empty.test", 80)
         self.assertEqual(connected, [])
+
+    def test_dns_resolution_failure_maps_to_url_rejected_error(self):
+        def broken(_h, _p):
+            raise socket.gaierror("temporary failure")
+
+        backend = netguard.PinnedBackend(resolver=broken, connector=None)
+        with self.assertRaises(netguard.URLRejectedError):
+            backend.connect_tcp("broken.test", 80)
+        self.assertTrue(issubclass(
+            netguard.DNSResolutionError, netguard.URLRejectedError))
+        self.assertTrue(issubclass(
+            netguard.DNSResolutionError, httpcore.ConnectError))
+        with self._client(broken) as client:
+            with self.assertRaises(netguard.URLRejectedError):
+                client.get("http://broken.test/")
+        with self._client(lambda _h, _p: []) as client:
+            with self.assertRaises(netguard.URLRejectedError):
+                client.get("http://empty.test/")
+
+    def test_web_osint_url_uses_netguard_policy(self):
+        saved = os.environ.get("STARLING_SSRF_RESOLVE")
+        os.environ["STARLING_SSRF_RESOLVE"] = "0"
+        try:
+            for url in (
+                "http://foo.localhost/", "http://foo.home.arpa/",
+                "http://metadata/", "http://example.com:99999/",
+                "http://user:pass@example.com/", "http://2130706433/",
+            ):
+                with self.assertRaises(ValueError, msg=url):
+                    web_osint._url(url)
+            self.assertEqual(web_osint._url("example.com"),
+                             "https://example.com")
+            self.assertEqual(web_osint._url("https://example.com/a?b=1"),
+                             "https://example.com/a?b=1")
+        finally:
+            if saved is None:
+                os.environ.pop("STARLING_SSRF_RESOLVE", None)
+            else:
+                os.environ["STARLING_SSRF_RESOLVE"] = saved
 
     def test_real_pinned_connection_preserves_host_header_and_ignores_proxy_env(self):
         saved = {k: os.environ.get(k) for k in (
@@ -1163,7 +1249,7 @@ class WorkflowHardeningTests(unittest.TestCase):
     def test_security_checks_cannot_silently_pass_and_ci_runs_gates(self):
         scan = self._workflow("security-scan.yml")
         self.assertNotIn("continue-on-error", scan)
-        self.assertIn("scripts/security_check.py", scan)
+        self.assertIn("scripts/security_check.py --strict", scan)
         ci = self._workflow("ci.yml")
         self.assertIn("pip-audit --strict -r requirements.txt", ci)
         self.assertIn("scripts/verify_clients.py --require-sdk", ci)
@@ -1171,3 +1257,85 @@ class WorkflowHardeningTests(unittest.TestCase):
         self.assertIn("unittest discover -s tests", ci)
         self.assertIn("ruff check .", ci)
         self.assertIn("mypy", ci)
+
+    def test_strict_security_check_uses_exact_approved_baseline(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "starling_security_check_test",
+            os.path.join(PROJECT, "scripts", "security_check.py"))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        baseline_path = os.path.join(
+            PROJECT, "scripts", "security_check_baseline.json")
+        entries = module.load_baseline(baseline_path)
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(
+            {(e["category"], e["path"], e["line"]) for e in entries},
+            {("subprocess-review", "modules/identity_recon.py", 226),
+             ("subprocess-review", "scripts/verify_clients.py", 189)})
+        for entry in entries:
+            self.assertTrue(entry["justification"])
+
+        out_dir = tempfile.mkdtemp(prefix="starling-seccheck-")
+        code = module.main(["--root", PROJECT, "--out-dir", out_dir, "--strict"])
+        self.assertEqual(code, 0)
+        with open(os.path.join(out_dir, "security-report.json"),
+                  encoding="utf-8") as fh:
+            report = json.load(fh)
+        self.assertEqual(report["failures"], 0)
+        self.assertEqual(report["warnings"], 0)
+        self.assertEqual(report["baselined_warnings"], 2)
+        self.assertEqual(report["baseline"]["matched"], 2)
+        self.assertEqual(report["baseline"]["unused"], 0)
+
+        # Only an exact approved WARN matches; a shifted line or FAIL never does.
+        shifted = module.Finding(
+            "WARN", entries[0]["category"], entries[0]["path"],
+            entries[0]["line"] + 50, entries[0]["message"])
+        active, baselined, unused = module.apply_baseline([shifted], entries)
+        self.assertEqual(active, [shifted])
+        self.assertEqual(baselined, [])
+        self.assertEqual(len(unused), 2)
+        failing = module.Finding(
+            "FAIL", entries[0]["category"], entries[0]["path"],
+            entries[0]["line"], entries[0]["message"])
+        active, baselined, _unused = module.apply_baseline([failing], entries)
+        self.assertEqual(active, [failing])
+        self.assertEqual(baselined, [])
+
+        # A new/unapproved WARN or stale baseline entry must fail --strict.
+        partial = os.path.join(out_dir, "partial-baseline.json")
+        with open(partial, "w", encoding="utf-8") as fh:
+            json.dump({"version": 1, "approved_findings": [{
+                "category": entries[0]["category"], "path": entries[0]["path"],
+                "line": entries[0]["line"], "message": entries[0]["message"],
+                "justification": entries[0]["justification"],
+            }]}, fh)
+        partial_out = os.path.join(out_dir, "partial")
+        self.assertEqual(module.main([
+            "--root", PROJECT, "--out-dir", partial_out,
+            "--baseline", partial, "--strict"]), 1)
+        with open(os.path.join(partial_out, "security-report.json"),
+                  encoding="utf-8") as fh:
+            partial_report = json.load(fh)
+        self.assertEqual(partial_report["warnings"], 1)
+        self.assertEqual(partial_report["baselined_warnings"], 1)
+
+        stale = os.path.join(out_dir, "stale-baseline.json")
+        stale_entries = list(entries) + [{
+            "category": "subprocess-review", "path": "scripts/stale.py",
+            "line": 1,
+            "message": "subprocess invocation — stale approved entry",
+            "justification": "regression fixture",
+        }]
+        with open(stale, "w", encoding="utf-8") as fh:
+            json.dump({"version": 1, "approved_findings": stale_entries}, fh)
+        stale_out = os.path.join(out_dir, "stale")
+        self.assertEqual(module.main([
+            "--root", PROJECT, "--out-dir", stale_out,
+            "--baseline", stale, "--strict"]), 1)
+        with open(os.path.join(stale_out, "security-report.json"),
+                  encoding="utf-8") as fh:
+            stale_report = json.load(fh)
+        self.assertEqual(stale_report["warnings"], 1)
+        self.assertEqual(stale_report["baseline"]["unused"], 1)

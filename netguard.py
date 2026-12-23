@@ -63,6 +63,10 @@ class BlockedAddressError(httpcore.ConnectError, URLRejectedError):
     """A resolved or literal address is not public unicast."""
 
 
+class DNSResolutionError(httpcore.ConnectError, URLRejectedError):
+    """A hostname could not be resolved to a validated connection target."""
+
+
 _BACKEND_BASE = httpcore.NetworkBackend
 _TRANSPORT_BASE = httpx.BaseTransport
 
@@ -137,6 +141,24 @@ def validate_url(value):
     return text
 
 
+def validate_resolved_host(host):
+    """Resolve *host* and reject any non-public address (preflight check).
+
+    Callers that only need syntax/host validation can use :func:`validate_url`;
+    the pinned transport performs the authoritative resolution check at connect.
+    """
+    infos = socket.getaddrinfo(host, None)
+    for info in infos:
+        raw = str(info[4][0]).split("%", 1)[0]
+        try:
+            addr = ipaddress.ip_address(raw)
+        except ValueError:
+            continue
+        reason = nonpublic_reason(addr)
+        if reason:
+            raise URLRejectedError(reason)
+
+
 def _origin(url):
     parsed = urlsplit(url)
     scheme = parsed.scheme.lower()
@@ -180,10 +202,10 @@ class PinnedBackend(_BACKEND_BASE):
         try:
             infos = list(self._resolver(host_text, port) or [])
         except OSError as exc:
-            raise httpcore.ConnectError(
+            raise DNSResolutionError(
                 f"DNS resolution failed for {_clean_host(host_text)}") from exc
         if not infos:
-            raise httpcore.ConnectError(
+            raise DNSResolutionError(
                 f"DNS resolution returned no addresses for {_clean_host(host_text)}")
 
         validated = []
@@ -401,9 +423,17 @@ class HardenedClient:
         try:
             return self._client.send(request, stream=True, follow_redirects=False)
         except httpx.ConnectError as exc:
-            text = str(exc)
-            if "refusing connection" in text or "DNS resolution returned no" in text:
-                raise URLRejectedError(text) from exc
+            if isinstance(exc, URLRejectedError):
+                raise
+            # httpx maps httpcore exceptions while preserving the original
+            # validation exception in the cause chain; surface it uniformly.
+            cause = exc.__cause__
+            seen = set()
+            while cause is not None and id(cause) not in seen:
+                if isinstance(cause, URLRejectedError):
+                    raise URLRejectedError(str(exc)) from exc
+                seen.add(id(cause))
+                cause = cause.__cause__
             raise
 
     @staticmethod

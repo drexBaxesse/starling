@@ -90,6 +90,18 @@ All notable changes to Starling are documented here, following
   client verification (`verify_clients.py --require-sdk` / `--raw`, including
   rejected-argument redaction checks) to CI, and aligned README/SECURITY/
   CHANGELOG with the 149-test offline suite and current verification flow.
+- **Phase 2.0 audit hygiene:** removed the duplicate transient-DNS note in
+  `domain_permutations`; `username_search` now discloses how many sites
+  failed transiently and marks coverage incomplete when hits and failures
+  coexist; `netguard` DNS resolution failures raise `DNSResolutionError`
+  (both `httpcore.ConnectError` and `URLRejectedError`) and `HardenedClient`
+  maps validation causes to `URLRejectedError`; `web_osint._url` now
+  delegates URL/host policy to `netguard.validate_url` (removing duplicated
+  policy); and `security_check.py --strict` supports an explicit exact-match
+  baseline (`scripts/security_check_baseline.json`, currently the two
+  reviewed list-argv subprocess sites), rejecting new warnings and stale
+  entries. `security-scan.yml` now runs the static fallback with `--strict`.
+  Offline suite is 154 tests.
 
 ### Fixed
 

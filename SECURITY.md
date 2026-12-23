@@ -179,8 +179,10 @@ and `.onion`/Tor tooling (Starling never contacts onion services).
 # Full offline test suite
 python -m unittest discover -s tests -v
 
-# Static security audit (stdlib only) + report files
-python scripts/security_check.py --out-dir security-artifacts
+# Static security audit (stdlib only, strict) + report files.
+# Only exact reviewed entries in scripts/security_check_baseline.json are
+# approved; any new warning or stale baseline entry exits nonzero.
+python scripts/security_check.py --strict --out-dir security-artifacts
 
 # Live stdio smoke check: initialize + tools/list + starling_status,
 # booleans only, dummy-secret leak probe (SDK and raw fallback modes)
@@ -198,8 +200,11 @@ git ls-files | grep -E '(^|/)\.env($|\.)|(^|/)[^/]+\.key$' | grep -v '\.env\.exa
 ```
 
 In CI, `security-scan.yml` additionally runs the AgentAvow MCP security
-scan (`fail_on: do_not_connect`) and the static fallback check without
-`continue-on-error`, uploading the report as a workflow artifact tied to the
-commit. `ci.yml` runs `pip-audit --strict`, SDK and raw JSON-RPC client
+scan (`fail_on: do_not_connect`) and the static fallback check with
+`--strict` and no `continue-on-error`, uploading the report as a workflow
+artifact tied to the commit. Strict mode fails on any warning not matched
+exactly by the reviewed baseline (`scripts/security_check_baseline.json`,
+currently the two list-argv `subprocess-review` sites) or on a stale
+baseline entry. `ci.yml` runs `pip-audit --strict`, SDK and raw JSON-RPC client
 verification, offline tests, `ruff`, `mypy`, and coverage on Python
 3.10–3.12. All workflow Actions are pinned to full commit SHAs.

@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "description": "Explicitly reviewed static-audit warning baseline for Starling. Entries match exactly one WARN finding by category, repository-relative path, line and message. Any new warning, changed line, or stale entry fails security_check.py --strict. FAIL findings can never be baselined.",
+  "approved_findings": [
+    {
+      "category": "subprocess-review",
+      "path": "modules/identity_recon.py",
+      "line": 226,
+      "message": "subprocess invocation — confirm argv is a fixed list and input is validated (list-argv pattern expected)",
+      "justification": "username_search invokes locally installed sherlock/maigret via shutil.which and subprocess.run with a fixed argv list, text mode, 120s timeout and check=False; shell=True is never used and the username argument is validated before use."
+    },
+    {
+      "category": "subprocess-review",
+      "path": "scripts/verify_clients.py",
+      "line": 189,
+      "message": "subprocess invocation — confirm argv is a fixed list and input is validated (list-argv pattern expected)",
+      "justification": "The raw JSON-RPC verification mode starts server.py with a fixed [python, server.py] argv list, a hermetic copied environment and explicit timeout; shell=True is never used and the input is a local repository path."
+    }
+  ]
+}

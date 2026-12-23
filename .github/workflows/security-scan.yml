@@ -23,10 +23,11 @@ jobs:
           comment_on_pr: true
 
       # Fallback static audit: stdlib-only, runs on the bare runner python,
-      # always produces the report artifact, and fails the job on FAIL findings.
+      # always produces the report artifact, and fails on FAIL findings or any
+      # WARN not explicitly approved in scripts/security_check_baseline.json.
       - name: Static fallback check (scripts/security_check.py)
         if: always()
-        run: python3 scripts/security_check.py --out-dir security-artifacts
+        run: python3 scripts/security_check.py --strict --out-dir security-artifacts
 
       - name: Upload static security report artifact
         if: always()
