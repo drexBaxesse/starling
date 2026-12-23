@@ -1,4 +1,3 @@
-# Never bake local state or secrets into the image.
 .git
 .github
 .venv
@@ -9,12 +8,8 @@ __pycache__
 .ruff_cache
 .coverage
 htmlcov
-
-# Runtime state (mount as volumes instead)
 data/
 reports/
-
-# Secrets — provide at runtime via env / *_KEY_FILE mounts, never in-image
 .env
 .env.*
 !.env.example
