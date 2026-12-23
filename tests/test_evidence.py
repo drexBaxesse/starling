@@ -148,10 +148,10 @@ class Phase1ABase(unittest.TestCase):
 
 
 class MigrationTests(Phase1ABase):
-    def test_fresh_database_reaches_version_two_with_full_schema(self):
+    def test_fresh_database_reaches_version_three_with_full_schema(self):
         out = correlation.add_entity("domain", "example.com")
         self.assertIn("added entity", out)
-        self.assertEqual(self._query("PRAGMA user_version")[0][0], 2)
+        self.assertEqual(self._query("PRAGMA user_version")[0][0], 3)
         tables = {r[0] for r in self._query(
             "SELECT name FROM sqlite_master WHERE type='table'")}
         for expected in (
@@ -163,7 +163,7 @@ class MigrationTests(Phase1ABase):
             self.assertIn(expected, tables)
         versions = [r[0] for r in self._query(
             "SELECT version FROM schema_migrations ORDER BY version")]
-        self.assertEqual(versions, [1, 2])
+        self.assertEqual(versions, [1, 2, 3])
 
     def test_current_v0_migrates_preserving_ids_cases_and_links(self):
         _make_current_v0(self.db_path)
@@ -276,7 +276,7 @@ class MigrationTests(Phase1ABase):
         with ThreadPoolExecutor(max_workers=8) as pool:
             results = list(pool.map(lambda _: _migrate_worker(self.db_path), range(8)))
         self.assertTrue(all(results))
-        self.assertEqual(self._query("PRAGMA user_version")[0][0], 2)
+        self.assertEqual(self._query("PRAGMA user_version")[0][0], 3)
         inventory = evidence.get_backup_inventory(self.db_path)["backups"]
         self.assertEqual(len(inventory), 1)
         self.assertEqual(self._query("SELECT COUNT(*) FROM entities")[0][0], 3)

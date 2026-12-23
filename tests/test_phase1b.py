@@ -1271,7 +1271,7 @@ class WorkflowHardeningTests(unittest.TestCase):
         self.assertEqual(len(entries), 2)
         self.assertEqual(
             {(e["category"], e["path"], e["line"]) for e in entries},
-            {("subprocess-review", "modules/identity_recon.py", 226),
+            {("subprocess-review", "modules/identity_recon.py", 241),
              ("subprocess-review", "scripts/verify_clients.py", 189)})
         for entry in entries:
             self.assertTrue(entry["justification"])

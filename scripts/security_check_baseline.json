@@ -5,7 +5,7 @@
     {
       "category": "subprocess-review",
       "path": "modules/identity_recon.py",
-      "line": 226,
+      "line": 241,
       "message": "subprocess invocation — confirm argv is a fixed list and input is validated (list-argv pattern expected)",
       "justification": "username_search invokes locally installed sherlock/maigret via shutil.which and subprocess.run with a fixed argv list, text mode, 120s timeout and check=False; shell=True is never used and the username argument is validated before use."
     },

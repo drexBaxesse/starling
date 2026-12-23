@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote
 
 import cache
+import capture
 import netguard
 import utils
 
@@ -134,7 +135,9 @@ def email_validate(email: str) -> str:
         return utils.error(f"email_validate {addr}: {exc}")
 
     if data.get("dns") == "nxdomain":
-        return f"{addr}: domain does not exist (NXDOMAIN)"
+        return capture.annotate(
+            f"{addr}: domain does not exist (NXDOMAIN)", source_key="dns",
+            outcome="not_found", reason_code="email_domain_nxdomain")
     deliverable = bool(data.get("mx") or data.get("a")) and not data.get("null_mx")
     lines = [
         f"email {addr}" + (" [cached]" if hit else ""),
@@ -150,7 +153,14 @@ def email_validate(email: str) -> str:
         lines.append(f"- A fallback: {', '.join(data['a'][:5])}")
     if data.get("disposable"):
         lines.append("- warning: disposable/temporary email provider")
-    return utils.finalize("\n".join(lines))
+    has_dns = bool(data.get("mx") or data.get("a") or data.get("null_mx"))
+    if has_dns:
+        return capture.annotate(
+            utils.finalize("\n".join(lines)), source_key="dns",
+            outcome="success", reason_code="email_dns_records")
+    return capture.annotate(
+        utils.finalize("\n".join(lines)), source_key="dns",
+        outcome="empty", reason_code="email_no_mail_records")
 
 
 def email_gravatar(email: str) -> str:
@@ -200,7 +210,10 @@ def email_gravatar(email: str) -> str:
         return utils.error(f"email_gravatar {addr}: {exc}")
 
     if not data.get("found"):
-        return f"no Gravatar profile for {addr} (hash {digest})"
+        return capture.annotate(
+            f"no Gravatar profile for {addr} (hash {digest})",
+            source_key="gravatar", outcome="empty",
+            reason_code="gravatar_absent")
     lines = [f"Gravatar profile for {addr}" + (" [cached]" if hit else ""),
              f"- hash: {digest}"]
     for field, label in (("display", "display name"), ("about", "about"),
@@ -210,7 +223,9 @@ def email_gravatar(email: str) -> str:
     if data.get("accounts"):
         lines.append("- linked accounts:")
         lines += [f"  - {a}" for a in data["accounts"]]
-    return utils.finalize("\n".join(lines))
+    return capture.annotate(
+        utils.finalize("\n".join(lines)), source_key="gravatar",
+        outcome="success", reason_code="gravatar_profile")
 
 
 def _run_sherlock(username):
@@ -319,9 +334,20 @@ def username_search(username: str) -> str:
     method = data.get("method")
     found = data.get("found") or []
     suffix = " [cached]" if hit else ""
+    if method == "http probe":
+        source_key = "username_probe"
+    elif method == "sherlock/maigret":
+        source_key = "username_enumeration"
+    else:
+        source_key = ""
     if not found:
         scope = f"{data.get('checked')} sites" if data.get("checked") else "known sites"
-        return f"no profile found for '{name}' across {scope} ({method}){suffix}"
+        text = f"no profile found for '{name}' across {scope} ({method}){suffix}"
+        if source_key:
+            return capture.annotate(
+                text, source_key=source_key, outcome="empty",
+                reason_code="username_no_profiles")
+        return text
     lines = [f"profiles for '{name}': {len(found)} page(s) via {method}{suffix}"]
     lines += [f"- {item}" for item in utils.cap_list(found, 80)]
     failed = data.get("failed") or 0
@@ -331,7 +357,17 @@ def username_search(username: str) -> str:
                      "coverage incomplete")
     lines.append("- note: a handle page is not proof of identity; only signed "
                  "proofs or official links attribute an account to a person")
-    return utils.finalize("\n".join(lines))
+    text = utils.finalize("\n".join(lines))
+    if not source_key:
+        return text
+    if failed:
+        return capture.annotate(
+            text, source_key=source_key, outcome="incomplete", complete=False,
+            reason_code=("username_probe_partial" if source_key == "username_probe"
+                         else "username_enumeration_partial"))
+    return capture.annotate(
+        text, source_key=source_key, outcome="success",
+        reason_code="username_profiles")
 
 
 def username_variants(name: str, extra_terms: str = "") -> str:
@@ -470,7 +506,10 @@ def github_osint(username: str) -> str:
         return utils.error(f"github_osint {name}: {exc}")
 
     if not data.get("found"):
-        return f"no public GitHub profile for '{name}'" + (" [cached]" if hit else "")
+        return capture.annotate(
+            f"no public GitHub profile for '{name}'" + (" [cached]" if hit else ""),
+            source_key="github_osint", outcome="not_found",
+            reason_code="github_profile_absent")
     profile = data.get("profile") or {}
     lines = [f"GitHub @{profile.get('login') or name}" + (" [cached]" if hit else "")]
     for field, label in (("name", "name"), ("company", "company"), ("blog", "blog/website"),
@@ -513,7 +552,9 @@ def github_osint(username: str) -> str:
     if data.get("emails"):
         lines.append("- commit author emails (from public events):")
         lines += [f"  - {e}" for e in data["emails"]]
-    return utils.finalize("\n".join(lines))
+    return capture.annotate(
+        utils.finalize("\n".join(lines)), source_key="github_osint",
+        outcome="success", reason_code="github_profile")
 
 
 def hibp_lookup(email: str) -> str:
@@ -577,7 +618,9 @@ def hibp_lookup(email: str) -> str:
     suffix = " [cached]" if hit else ""
     breaches = data.get("breaches") or []
     if not breaches:
-        return f"no HIBP breach records for {addr}{suffix}"
+        return capture.annotate(
+            f"no HIBP breach records for {addr}{suffix}", source_key="hibp",
+            outcome="empty", reason_code="hibp_no_breaches")
     lines = [f"HIBP breaches for {addr}: {len(breaches)}{suffix}"]
     for breach in breaches:
         label = breach.get("title") or breach.get("name") or "unknown breach"
@@ -587,4 +630,6 @@ def hibp_lookup(email: str) -> str:
             lines.append(f"  - data classes: {', '.join(breach['data_classes'])}")
         if breach.get("description"):
             lines.append(f"  - {breach['description']}")
-    return utils.finalize("\n".join(lines))
+    return capture.annotate(
+        utils.finalize("\n".join(lines)), source_key="hibp",
+        outcome="success", reason_code="hibp_breaches")

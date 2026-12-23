@@ -24,6 +24,7 @@ if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
 import cache  # noqa: E402
+import capture  # noqa: E402
 import correlation  # noqa: E402
 import utils  # noqa: E402
 from modules import domain_recon, identity_recon, ip_intel, web_osint  # noqa: E402
@@ -393,14 +394,33 @@ def dispatch_tool(name, arguments, transport="call"):
         result = func(**checked)
     except Exception as exc:  # noqa: BLE001 - last-resort guard
         text = utils.error(f"{safe_name} failed: {exc}")
+        try:
+            capture.observe_tool_exception(
+                safe_name, text, checked, exception=exc)
+        except Exception:  # noqa: BLE001 - capture is best-effort
+            pass
         _audit_dispatch("tool.call", safe_name, checked, schema, "error",
                         transport, {"error_type": type(exc).__name__})
         return ToolResult(text, True)
     text = utils.redact_secrets(str(result))
     is_error = text.startswith("[error]")
+    report = None
+    try:
+        report = capture.observe_tool_result(
+            safe_name, result, text, checked)
+    except Exception:  # noqa: BLE001 - capture must never break dispatch
+        report = None
+    detail = {"reason": "reported_error"} if is_error else None
+    if report is not None:
+        try:
+            capture_detail = report.audit_detail()
+        except Exception:  # noqa: BLE001 - diagnostics are best-effort
+            capture_detail = {}
+        if capture_detail:
+            detail = dict(detail or {})
+            detail.update(capture_detail)
     _audit_dispatch("tool.call", safe_name, checked, schema,
-                    "error" if is_error else "success", transport,
-                    {"reason": "reported_error"} if is_error else None)
+                    "error" if is_error else "success", transport, detail)
     return ToolResult(text, is_error, getattr(result, "structured", None))
 
 

@@ -11,6 +11,7 @@ import re
 from urllib.parse import quote
 
 import cache
+import capture
 import netguard
 import utils
 
@@ -129,8 +130,12 @@ def crt_subdomains(domain: str, include_apex: bool = True) -> str:
         names = [n for n in names if n != name]
     if not names:
         if found:
-            return f"no subdomains found for {name} (apex only)" + (" [cached]" if hit else "")
-        return f"no certificate-transparency names found for {name}" + (" [cached]" if hit else "")
+            text = f"no subdomains found for {name} (apex only)" + (" [cached]" if hit else "")
+        else:
+            text = f"no certificate-transparency names found for {name}" + (" [cached]" if hit else "")
+        return capture.annotate(
+            text, source_key="crt.sh", outcome="empty",
+            reason_code="ct_no_names")
     shown = utils.cap_list(names, 150)
     lines = [
         f"crt.sh subdomains for {name}: {len(names)} unique"
@@ -138,7 +143,9 @@ def crt_subdomains(domain: str, include_apex: bool = True) -> str:
         + (" [cached]" if hit else ""),
     ]
     lines += [f"- {n}" for n in shown]
-    return utils.finalize("\n".join(lines))
+    return capture.annotate(
+        utils.finalize("\n".join(lines)), source_key="crt.sh",
+        outcome="success", reason_code="ct_names")
 
 
 def dns_lookup(domain: str, record_type: str = "A") -> str:
@@ -199,12 +206,20 @@ def dns_lookup(domain: str, record_type: str = "A") -> str:
     records = data.get("records", [])
     suffix = " [cached]" if hit else ""
     if status != "ok":
-        return f"{rtype} {name}: {status}{suffix}"
+        outcome = "not_found" if status == "nxdomain" else "empty"
+        reason = "dns_nxdomain" if status == "nxdomain" else "dns_noanswer"
+        return capture.annotate(
+            f"{rtype} {name}: {status}{suffix}", source_key="dns",
+            outcome=outcome, reason_code=reason)
     if not records:
-        return f"{rtype} {name}: no records{suffix}"
+        return capture.annotate(
+            f"{rtype} {name}: no records{suffix}", source_key="dns",
+            outcome="empty", reason_code="dns_no_records")
     lines = [f"{rtype} {name}: {len(records)} record(s){suffix}"]
     lines += [f"- {r}" for r in records]
-    return utils.finalize("\n".join(lines))
+    return capture.annotate(
+        utils.finalize("\n".join(lines)), source_key="dns",
+        outcome="success", reason_code="dns_records")
 
 
 DKIM_SELECTORS = ("default", "google", "selector1", "selector2", "k1")
@@ -392,10 +407,17 @@ def email_security(domain: str) -> str:
         lines.append("- DKIM: no common selector records found")
     if missing:
         lines.append(f"  - no record for selectors: {', '.join(missing)}")
-    if not spf.get("present") and not dmarc.get("present") and not present:
+    has_any = bool(spf.get("present") or dmarc.get("present") or present)
+    if not has_any:
         lines.append("- note: no SPF, DMARC or common-selector DKIM records "
                      "(the domain may not exist or may not publish mail records)")
-    return utils.finalize("\n".join(lines))
+    if has_any:
+        return capture.annotate(
+            utils.finalize("\n".join(lines)), source_key="dns",
+            outcome="success", reason_code="mail_security_records")
+    return capture.annotate(
+        utils.finalize("\n".join(lines)), source_key="dns",
+        outcome="error", reason_code="mail_security_ambiguous_missing")
 
 
 _HOMOGLYPHS = {"o": "0", "l": "1", "i": "1", "e": "3", "s": "5",
@@ -619,13 +641,21 @@ def whois_lookup(domain: str) -> str:
         ("status", "status"),
     ]
     lines = [f"WHOIS {name}" + (" [cached]" if hit else "")]
+    has_fields = False
     for field, label in order:
         value = data.get(field)
         if not value:
             continue
+        has_fields = True
         if isinstance(value, list):
             lines.append(f"- {label}:")
             lines += [f"  - {v}" for v in utils.cap_list(value, 20)]
         else:
             lines.append(f"- {label}: {utils.clean_text(str(value))[:300]}")
-    return utils.finalize("\n".join(lines))
+    if has_fields:
+        return capture.annotate(
+            utils.finalize("\n".join(lines)), source_key="whois_lookup",
+            outcome="success", reason_code="whois_fields")
+    return capture.annotate(
+        utils.finalize("\n".join(lines)), source_key="whois_lookup",
+        outcome="error", reason_code="whois_ambiguous_empty")

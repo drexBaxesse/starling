@@ -32,8 +32,13 @@ try:  # POSIX only; Windows falls back to SQLite's own locking.
 except ImportError:  # pragma: no cover - platform dependent
     fcntl = None  # type: ignore[assignment]
 
-SCHEMA_VERSION = 2
-SOURCE_POLICY_VERSION = 1
+SCHEMA_VERSION = 3
+SOURCE_POLICY_VERSION = 2
+# Historical migration/policy versions remain available for migration paths.
+_V1_SCHEMA_VERSION = 1
+_V2_SCHEMA_VERSION = 2
+_V1_POLICY_VERSION = 1
+_V2_POLICY_VERSION = 2
 SANITIZER_VERSION = "starling-p1a-1"
 
 _OBSERVATION_LIMIT = 200_000
@@ -956,6 +961,77 @@ _V2_SEMANTIC_GUARDS = [
     """,
 ]
 
+_V3_OBSERVATIONS_SQL = """
+CREATE TABLE observations_v3_new (
+    observation_id    TEXT PRIMARY KEY,
+    case_name         TEXT NOT NULL
+                      REFERENCES investigations(case_name)
+                      ON UPDATE CASCADE ON DELETE RESTRICT,
+    tool_name         TEXT NOT NULL,
+    provider          TEXT NOT NULL DEFAULT '',
+    source_key        TEXT NOT NULL,
+    origin            TEXT NOT NULL
+                      CHECK (origin IN ('tool', 'manual', 'external')),
+    query             TEXT NOT NULL,
+    query_args_json   TEXT NOT NULL DEFAULT '{}',
+    raw_output        TEXT NOT NULL,
+    output_sha256     TEXT NOT NULL,
+    output_truncated  INTEGER NOT NULL DEFAULT 0
+                      CHECK (output_truncated IN (0, 1)),
+    source_url        TEXT NOT NULL DEFAULT '',
+    outcome           TEXT NOT NULL
+                      CHECK (outcome IN (
+                          'success', 'empty', 'not_found', 'asserted',
+                          'transient_error', 'incomplete', 'error'
+                      )),
+    sanitizer_version TEXT NOT NULL,
+    observed_at       TEXT NOT NULL,
+    collected_at      TEXT NOT NULL,
+    expires_at        TEXT,
+    created_at        TEXT NOT NULL,
+    UNIQUE (observation_id, case_name)
+)
+"""
+
+_V3_OBSERVATION_INDEX_STATEMENTS = [
+    "CREATE INDEX IF NOT EXISTS idx_observations_case ON observations(case_name)",
+    "CREATE INDEX IF NOT EXISTS idx_observations_tool ON observations(tool_name)",
+]
+
+_V3_OBSERVATION_GUARDS = [
+    """
+    CREATE TRIGGER IF NOT EXISTS observations_no_update
+    BEFORE UPDATE ON observations
+    BEGIN
+        SELECT RAISE(ABORT, 'observations are immutable; create a new observation');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS observations_no_delete
+    BEFORE DELETE ON observations
+    BEGIN
+        SELECT RAISE(ABORT, 'observations cannot be deleted; create a corrective record');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS observations_asserted_origin_guard
+    BEFORE INSERT ON observations
+    WHEN NEW.outcome = 'asserted'
+     AND NEW.origin NOT IN ('manual', 'external')
+    BEGIN
+        SELECT RAISE(ABORT,
+            'asserted observations require a manual or external origin');
+    END
+    """,
+]
+
+_V3_OBSERVATION_COLUMNS = (
+    "observation_id", "case_name", "tool_name", "provider", "source_key",
+    "origin", "query", "query_args_json", "raw_output", "output_sha256",
+    "output_truncated", "source_url", "outcome", "sanitizer_version",
+    "observed_at", "collected_at", "expires_at", "created_at",
+)
+
 _POLICY_SEED = [
     # source_key, independence_group, eligible, notes
     ("dns", "dns", 1, "DNS resolution/email-security records"),
@@ -982,15 +1058,36 @@ _POLICY_SEED = [
     ("unknown", "unknown", 0, "Unclassified source; never eligible"),
 ]
 
+# Source policy v2 keeps every v1 entry unchanged and adds the new Phase 2A
+# source keys. Existing v1 policy rows stay untouched in source_policy.
+_POLICY_SEED_V2 = _POLICY_SEED + [
+    ("username_enumeration", "username_enumeration", 0,
+     "Sherlock/Maigret username enumeration; not eligible without review"),
+    ("username_probe", "username_probe", 0,
+     "Direct username HTTP probe; single-provider heuristic, not eligible"),
+    ("http_fingerprint", "direct_http", 1,
+     "Direct target HTTP fingerprint response"),
+    ("http_page", "direct_http", 1,
+     "Direct target HTTP page metadata; shares direct_http group"),
+    ("robots_txt", "direct_http", 1,
+     "Direct target robots.txt response; shares direct_http group"),
+]
+
 
 def _migration_checksum(version):
     if version == 1:
         source = "v1:" + _V1_ENTITIES_SQL + _V1_LINKS_SQL
-    else:
+    elif version == 2:
         source = "v2:" + "\n".join(
             _V2_TABLE_STATEMENTS + _V2_INDEX_STATEMENTS
             + _V2_OBSERVATION_GUARDS + _V2_SEMANTIC_GUARDS
         )
+    elif version == 3:
+        source = "v3:" + _V3_OBSERVATIONS_SQL + "\n".join(
+            _V3_OBSERVATION_INDEX_STATEMENTS + _V3_OBSERVATION_GUARDS
+        )
+    else:
+        raise ValueError(f"unknown migration version: {version}")
     return hashlib.sha256(source.encode("utf-8")).hexdigest()
 
 
@@ -1173,7 +1270,7 @@ def _apply_v2(conn):
             "INSERT OR IGNORE INTO source_policy "
             "(policy_version, source_key, independence_group, "
             "corroboration_eligible, reviewed_at, notes) VALUES(?,?,?,?,?,?)",
-            (SOURCE_POLICY_VERSION, source_key, group, eligible, now, notes),
+            (_V1_POLICY_VERSION, source_key, group, eligible, now, notes),
         )
     for statement in _V2_OBSERVATION_GUARDS:
         conn.execute(statement)
@@ -1182,7 +1279,65 @@ def _apply_v2(conn):
     detail = {
         "changed_entities_redacted": changed_entities,
         "changed_links_redacted": changed_links,
-        "source_policy_version": SOURCE_POLICY_VERSION,
+        "source_policy_version": _V1_POLICY_VERSION,
+    }
+    conn.execute(
+        "INSERT OR IGNORE INTO audit_log "
+        "(event_id, created_at, action, case_name, tool_name, target_type, "
+        "target_id, outcome, detail_json, sanitizer_version) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?)",
+        (
+            "audit_" + uuid.uuid4().hex, now, "schema.migrated", "", "migration",
+            "schema", str(_V2_SCHEMA_VERSION), "success",
+            sanitize_json(detail, max_length=2000), SANITIZER_VERSION,
+        ),
+    )
+
+
+def _apply_v3(conn):
+    """Add automatic-capture outcome and source-policy v2 support.
+
+    Preserves every historical observation row and ID while extending the
+    outcome CHECK constraint for ``incomplete``. Foreign keys are disabled
+    outside the transaction by the migration wrapper.
+    """
+    now = _utc_now()
+    # Cross-table triggers reference observations; SQLite reparses triggers
+    # during ALTER TABLE RENAME, so remove them before the table swap and
+    # recreate the exact v2 semantic guards afterwards.
+    for trigger in (
+        "evidence_observation_guard",
+        "evidence_assertion_guard",
+        "evidence_assessments_corroboration_guard",
+        "assessment_sources_guard",
+    ):
+        conn.execute(f"DROP TRIGGER IF EXISTS {trigger}")
+    conn.execute("DROP TABLE IF EXISTS observations_v3_new")
+    conn.execute(_V3_OBSERVATIONS_SQL)
+    names = ", ".join(_V3_OBSERVATION_COLUMNS)
+    conn.execute(
+        f"INSERT INTO observations_v3_new ({names}) "
+        f"SELECT {names} FROM observations"
+    )
+    conn.execute("DROP TABLE observations")
+    conn.execute("ALTER TABLE observations_v3_new RENAME TO observations")
+    for statement in _V3_OBSERVATION_INDEX_STATEMENTS:
+        conn.execute(statement)
+    for statement in _V3_OBSERVATION_GUARDS:
+        conn.execute(statement)
+    for statement in _V2_SEMANTIC_GUARDS:
+        conn.execute(statement)
+    for source_key, group, eligible, notes in _POLICY_SEED_V2:
+        conn.execute(
+            "INSERT OR IGNORE INTO source_policy "
+            "(policy_version, source_key, independence_group, "
+            "corroboration_eligible, reviewed_at, notes) VALUES(?,?,?,?,?,?)",
+            (_V2_POLICY_VERSION, source_key, group, eligible, now, notes),
+        )
+    detail = {
+        "outcome_incomplete_added": True,
+        "source_policy_version": _V2_POLICY_VERSION,
+        "source_policy_entries": len(_POLICY_SEED_V2),
     }
     conn.execute(
         "INSERT OR IGNORE INTO audit_log "
@@ -1262,6 +1417,9 @@ def _migrate_locked(db_path):
             if current < 2:
                 _apply_v2(conn)
                 _record_migration(conn, 2, "evidence_provenance_foundation")
+            if current < 3:
+                _apply_v3(conn)
+                _record_migration(conn, 3, "automatic_observation_capture")
             fk_errors = conn.execute("PRAGMA foreign_key_check").fetchall()
             if fk_errors:
                 raise RuntimeError(

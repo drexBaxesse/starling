@@ -15,6 +15,7 @@ import sqlite3
 import threading
 import uuid
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 
 import evidence
@@ -33,6 +34,26 @@ REPORT_DIR = utils.project_path(
     _ROOT,
 )
 _LOCK = threading.Lock()
+
+_AUTOMATIC_OBSERVATION_OUTCOMES = (
+    "success", "empty", "not_found", "transient_error", "incomplete", "error",
+)
+_OBSERVATION_OUTCOMES = (
+    "success", "empty", "not_found", "asserted", "transient_error",
+    "incomplete", "error",
+)
+
+
+@dataclass(frozen=True)
+class CaptureCommitResult:
+    """Typed result for an atomic automatic-capture observation commit."""
+
+    ok: bool
+    observation_ids: tuple[str, ...] = ()
+    error_stage: str = ""
+    reason: str = ""
+    error_type: str = ""
+
 
 def _now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -179,8 +200,7 @@ def _insert_observation_conn(conn, case_name, *, tool_name, provider, source_key
                              source_url="", observed_at="", expires_at=""):
     if origin not in ("tool", "manual", "external"):
         raise ValueError(f"unsupported observation origin: {origin}")
-    if outcome not in ("success", "empty", "not_found", "asserted",
-                       "transient_error", "error"):
+    if outcome not in _OBSERVATION_OUTCOMES:
         raise ValueError(f"unsupported observation outcome: {outcome}")
     _ensure_investigation(conn, case_name)
     raw_text = evidence.sanitize_text(raw_output)
@@ -323,6 +343,117 @@ def _find(conn, ref, case_name="default"):
         choices = ", ".join(f"#{r[0]}:{r[1]}" for r in rows)
         raise ValueError(f"ambiguous value '{ref}' ({choices}); use 'type:value' or an id")
     return None
+
+
+def capture_observations(specs) -> CaptureCommitResult:
+    """Atomically persist automatic-capture observations (default case only).
+
+    All specs are validated before any row is inserted, and all rows commit in
+    one transaction so a failure never leaves partial observations. Returns a
+    typed result: callers must not infer success from a string or empty IDs.
+    """
+    try:
+        items = list(specs)
+    except Exception as exc:  # noqa: BLE001 - typed failure boundary
+        return CaptureCommitResult(
+            False, error_stage="validation", reason="invalid_specs",
+            error_type=type(exc).__name__,
+        )
+    if not items:
+        return CaptureCommitResult(
+            False, error_stage="validation", reason="empty_specs",
+            error_type="ValueError",
+        )
+    validated = []
+    for spec in items:
+        if not isinstance(spec, dict):
+            return CaptureCommitResult(
+                False, error_stage="validation", reason="invalid_spec",
+                error_type="ValueError",
+            )
+        if spec.get("case_name", "default") != "default":
+            return CaptureCommitResult(
+                False, error_stage="validation", reason="case_not_default",
+                error_type="ValueError",
+            )
+        if spec.get("origin") != "tool":
+            return CaptureCommitResult(
+                False, error_stage="validation", reason="invalid_origin",
+                error_type="ValueError",
+            )
+        if spec.get("outcome") not in _AUTOMATIC_OBSERVATION_OUTCOMES:
+            return CaptureCommitResult(
+                False, error_stage="validation", reason="invalid_outcome",
+                error_type="ValueError",
+            )
+        if not isinstance(spec.get("tool_name"), str) or not spec["tool_name"]:
+            return CaptureCommitResult(
+                False, error_stage="validation", reason="invalid_tool_name",
+                error_type="ValueError",
+            )
+        if not isinstance(spec.get("source_key"), str) or not spec["source_key"]:
+            return CaptureCommitResult(
+                False, error_stage="validation", reason="invalid_source_key",
+                error_type="ValueError",
+            )
+        if not isinstance(spec.get("raw_output"), str):
+            return CaptureCommitResult(
+                False, error_stage="validation", reason="invalid_raw_output",
+                error_type="ValueError",
+            )
+        validated.append(spec)
+
+    try:
+        with _LOCK:
+            with _session() as conn:
+                observation_ids = []
+                audit_entries = []
+                for spec in validated:
+                    obs_id = _insert_observation_conn(
+                        conn, "default",
+                        tool_name=spec["tool_name"],
+                        provider=spec.get("provider", ""),
+                        source_key=spec["source_key"],
+                        origin="tool",
+                        query=spec.get("query", ""),
+                        query_args=spec.get("query_args") or {},
+                        raw_output=spec["raw_output"],
+                        outcome=spec["outcome"],
+                        source_url=spec.get("source_url", ""),
+                        observed_at=spec.get("observed_at", ""),
+                        expires_at=spec.get("expires_at", ""),
+                    )
+                    observation_ids.append(obs_id)
+                    audit_entries.append({
+                        "observation_id": obs_id,
+                        "source_key": spec["source_key"],
+                        "outcome": spec["outcome"],
+                    })
+                _audit_conn(
+                    conn, "observation.captured", case_name="default",
+                    tool_name=validated[0]["tool_name"],
+                    target_type="observation",
+                    target_id=(observation_ids[0] if len(observation_ids) == 1
+                               else ",".join(observation_ids)),
+                    outcome="persisted",
+                    detail={"observations": audit_entries},
+                )
+                return CaptureCommitResult(True, tuple(observation_ids))
+    except evidence.SanitizationError as exc:
+        return CaptureCommitResult(
+            False, error_stage="sanitization", reason="sanitization_failed",
+            error_type=type(exc).__name__,
+        )
+    except (sqlite3.Error, OSError) as exc:
+        return CaptureCommitResult(
+            False, error_stage="storage", reason="storage_failed",
+            error_type=type(exc).__name__,
+        )
+    except Exception as exc:  # noqa: BLE001 - typed failure boundary
+        return CaptureCommitResult(
+            False, error_stage="storage", reason="storage_failed",
+            error_type=type(exc).__name__,
+        )
 
 
 def record_observation(tool_name: str, query: str = "", raw_output: str = "",

@@ -12,6 +12,7 @@ import re
 from urllib.parse import quote, urlparse
 
 import cache
+import capture
 import netguard
 import utils
 
@@ -116,7 +117,9 @@ def ip_geo(ip: str) -> str:
         return utils.error(f"ip_geo {addr}: {exc}")
 
     if data.get("status") == "notfound":
-        return f"no geolocation data for {addr}"
+        return capture.annotate(
+            f"no geolocation data for {addr}", source_key="ip_geo",
+            outcome="not_found", reason_code="ip_geo_not_found")
     if data.get("status") != "success":
         return utils.error(f"ip_geo {addr}: {data.get('message')}")
     flags = [k for k in ("proxy", "hosting", "mobile") if data.get(k)]
@@ -132,7 +135,9 @@ def ip_geo(ip: str) -> str:
         lines.append(f"- reverse dns: {data['reverse']}")
     if flags:
         lines.append(f"- flags: {', '.join(flags)}")
-    return utils.finalize("\n".join(lines))
+    return capture.annotate(
+        utils.finalize("\n".join(lines)), source_key="ip_geo",
+        outcome="success", reason_code="ip_geo_record")
 
 
 def _normalize_shodan_full(data):
@@ -219,7 +224,23 @@ def ip_ports(ip: str) -> str:
         message = f"Shodan InternetDB has no observations for {addr}"
         if data.get("full_checked"):
             message += "; Shodan full API returned no usable record either"
-        return message + (" [cached]" if hit else "")
+        entries = [{
+            "source_key": "shodan_internetdb",
+            "outcome": "empty",
+            "complete": True,
+            "reason_code": "internetdb_no_observations",
+            "raw_output": f"Shodan InternetDB {addr}\n- open ports: none recorded",
+        }]
+        if data.get("full_checked"):
+            entries.append({
+                "source_key": "shodan",
+                "outcome": "empty",
+                "complete": True,
+                "reason_code": "shodan_full_no_record",
+                "raw_output": f"Shodan API {addr}\n- no usable host record",
+            })
+        return capture.annotate_entries(
+            message + (" [cached]" if hit else ""), entries)
     header = f"Shodan InternetDB {addr}"
     if full:
         header += " (+ optional Shodan API)"
@@ -247,7 +268,65 @@ def ip_ports(ip: str) -> str:
             lines.append(f"  - CVEs (full): {', '.join(map(str, full['vulns']))}")
         if full.get("hostnames"):
             lines.append(f"  - hostnames (full): {', '.join(map(str, full['hostnames']))}")
-    return utils.finalize("\n".join(lines))
+    entries = []
+    if has_internetdb:
+        idb_lines = [f"Shodan InternetDB {addr}",
+                     f"- open ports: {', '.join(map(str, data['ports'])) or 'none recorded'}"]
+        for field, label in (("hostnames", "hostnames"), ("cpes", "services (CPE)"),
+                             ("tags", "tags"), ("vulns", "CVEs")):
+            values = data.get(field) or []
+            if values:
+                idb_lines.append(f"- {label}:")
+                idb_lines += [f"  - {v}" for v in values]
+        entries.append({
+            "source_key": "shodan_internetdb",
+            "outcome": "success",
+            "complete": True,
+            "reason_code": "internetdb_observations",
+            "raw_output": "\n".join(idb_lines),
+        })
+    else:
+        entries.append({
+            "source_key": "shodan_internetdb",
+            "outcome": "empty",
+            "complete": True,
+            "reason_code": "internetdb_no_observations",
+            "raw_output": f"Shodan InternetDB {addr}\n- open ports: none recorded",
+        })
+    if has_full:
+        full_lines = [f"Shodan API {addr}"]
+        if full.get("ports"):
+            full_lines.append(
+                f"- open ports: {', '.join(map(str, full['ports']))}")
+        for field, label in (("os", "os"), ("org", "org"), ("isp", "isp"),
+                             ("asn", "asn"), ("last_update", "last update")):
+            if full.get(field):
+                full_lines.append(f"- {label}: {full[field]}")
+        if full.get("services"):
+            full_lines.append("- services:")
+            full_lines += [f"  - {s}" for s in full["services"]]
+        if full.get("vulns"):
+            full_lines.append(
+                f"- CVEs: {', '.join(map(str, full['vulns']))}")
+        if full.get("hostnames"):
+            full_lines.append(
+                f"- hostnames: {', '.join(map(str, full['hostnames']))}")
+        entries.append({
+            "source_key": "shodan",
+            "outcome": "success",
+            "complete": True,
+            "reason_code": "shodan_full_record",
+            "raw_output": "\n".join(full_lines),
+        })
+    elif data.get("full_checked"):
+        entries.append({
+            "source_key": "shodan",
+            "outcome": "empty",
+            "complete": True,
+            "reason_code": "shodan_full_no_record",
+            "raw_output": f"Shodan API {addr}\n- no usable host record",
+        })
+    return capture.annotate_entries(utils.finalize("\n".join(lines)), entries)
 
 
 def ip_reverse_dns(ip: str) -> str:
@@ -281,9 +360,13 @@ def ip_reverse_dns(ip: str) -> str:
 
     suffix = " [cached]" if hit else ""
     if not names:
-        return f"no PTR record for {addr}{suffix}"
+        return capture.annotate(
+            f"no PTR record for {addr}{suffix}", source_key="dns",
+            outcome="empty", reason_code="ptr_no_records")
     lines = [f"PTR {addr}{suffix}"] + [f"- {n}" for n in utils.dedupe(names)]
-    return utils.finalize("\n".join(lines))
+    return capture.annotate(
+        utils.finalize("\n".join(lines)), source_key="dns",
+        outcome="success", reason_code="ptr_records")
 
 
 def ip_rdap(ip: str) -> str:
@@ -330,7 +413,9 @@ def ip_rdap(ip: str) -> str:
         return utils.error(f"ip_rdap {addr}: {exc}")
 
     if data.get("status") != "ok":
-        return f"no RDAP record for {addr}"
+        return capture.annotate(
+            f"no RDAP record for {addr}", source_key="rdap",
+            outcome="not_found", reason_code="rdap_no_record")
     lines = [f"RDAP {addr}" + (" [cached]" if hit else "")]
     for field, label in (("name", "network"), ("handle", "handle"), ("type", "type"),
                          ("country", "country")):
@@ -341,7 +426,9 @@ def ip_rdap(ip: str) -> str:
     if data.get("entities"):
         lines.append("- abuse/contacts:")
         lines += [f"  - {e}" for e in data["entities"]]
-    return utils.finalize("\n".join(lines))
+    return capture.annotate(
+        utils.finalize("\n".join(lines)), source_key="rdap",
+        outcome="success", reason_code="rdap_record")
 
 
 def _asn_label(value):
@@ -392,7 +479,10 @@ def ip_bgp(ip: str) -> str:
         return utils.error(f"ip_bgp {addr}: {exc}")
 
     if data.get("status") != "ok":
-        return f"no RIPEstat BGP data for {addr}" + (" [cached]" if hit else "")
+        return capture.annotate(
+            f"no RIPEstat BGP data for {addr}" + (" [cached]" if hit else ""),
+            source_key="ripestat", outcome="empty",
+            reason_code="bgp_no_data")
     lines = [f"BGP {addr}" + (" [cached]" if hit else "")]
     if data.get("prefix"):
         lines.append(f"- announced prefix: {data['prefix']}")
@@ -402,7 +492,12 @@ def ip_bgp(ip: str) -> str:
         lines.append(f"- holder: {data['holder']}")
     if len(lines) == 1:
         lines.append("- RIPEstat returned no prefix/ASN data")
-    return utils.finalize("\n".join(lines))
+        return capture.annotate(
+            utils.finalize("\n".join(lines)), source_key="ripestat",
+            outcome="empty", reason_code="bgp_empty")
+    return capture.annotate(
+        utils.finalize("\n".join(lines)), source_key="ripestat",
+        outcome="success", reason_code="bgp_record")
 
 
 _DOMAIN_TOKEN_RE = re.compile(
@@ -480,13 +575,22 @@ def virustotal_lookup(indicator: str) -> str:
         return utils.error(f"virustotal_lookup {target}: {exc}")
 
     if data.get("status") != "ok":
-        return f"no VirusTotal report for {target} ({kind})" + (" [cached]" if hit else "")
+        return capture.annotate(
+            f"no VirusTotal report for {target} ({kind})"
+            + (" [cached]" if hit else ""),
+            source_key="virustotal", outcome="not_found",
+            reason_code="vt_no_report")
     lines = [f"VirusTotal {kind} {target}" + (" [cached]" if hit else "")]
     for field, value in (data.get("fields") or {}).items():
         lines.append(f"- {field.replace('_', ' ')}: {value}")
     if len(lines) == 1:
         lines.append("- VirusTotal returned no summary fields")
-    return utils.finalize("\n".join(lines))
+        return capture.annotate(
+            utils.finalize("\n".join(lines)), source_key="virustotal",
+            outcome="empty", reason_code="vt_no_fields")
+    return capture.annotate(
+        utils.finalize("\n".join(lines)), source_key="virustotal",
+        outcome="success", reason_code="vt_report")
 
 
 vt_lookup = virustotal_lookup

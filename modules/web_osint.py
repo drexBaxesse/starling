@@ -13,6 +13,7 @@ import re
 from urllib.parse import quote, urljoin, urlparse
 
 import cache
+import capture
 import netguard
 import utils
 
@@ -177,7 +178,9 @@ def http_fingerprint(url: str) -> str:
     if data.get("headers"):
         lines.append("- headers:")
         lines += [f"  - {k}: {v}" for k, v in data["headers"].items()]
-    return utils.finalize("\n".join(lines))
+    return capture.annotate(
+        utils.finalize("\n".join(lines)), source_key="http_fingerprint",
+        outcome="success", reason_code="http_fingerprint_response")
 
 
 def page_metadata(url: str) -> str:
@@ -261,7 +264,9 @@ def page_metadata(url: str) -> str:
     if data.get("external_links"):
         lines.append(f"- external links: {len(data['external_links'])} (sample)")
         lines += [f"  - {link}" for link in data["external_links"][:20]]
-    return utils.finalize("\n".join(lines))
+    return capture.annotate(
+        utils.finalize("\n".join(lines)), source_key="http_page",
+        outcome="success", reason_code="http_page_metadata")
 
 
 def robots_txt(url: str) -> str:
@@ -315,7 +320,10 @@ def robots_txt(url: str) -> str:
         return utils.error(f"robots_txt {robots_url}: {exc}")
 
     if data.get("status") != 200:
-        return f"{robots_url}: HTTP {data.get('status')} (no robots.txt)"
+        return capture.annotate(
+            f"{robots_url}: HTTP {data.get('status')} (no robots.txt)",
+            source_key="robots_txt", outcome="not_found",
+            reason_code="robots_not_found")
     lines = [f"robots.txt {robots_url}" + (" [cached]" if hit else "")]
     if data.get("agents"):
         lines.append(f"- user-agents: {', '.join(data['agents'])}")
@@ -325,7 +333,9 @@ def robots_txt(url: str) -> str:
         if values:
             lines.append(f"- {label}:")
             lines += [f"  - {v}" for v in values]
-    return utils.finalize("\n".join(lines))
+    return capture.annotate(
+        utils.finalize("\n".join(lines)), source_key="robots_txt",
+        outcome="success", reason_code="robots_rules")
 
 
 def web_search(query: str, max_results: int = 10) -> str:
@@ -375,14 +385,19 @@ def web_search(query: str, max_results: int = 10) -> str:
         return utils.error(f"web_search {text!r}: {exc}")
 
     if not rows:
-        return f"no results for {text!r}" + (" [cached]" if hit else "")
+        return capture.annotate(
+            f"no results for {text!r}" + (" [cached]" if hit else ""),
+            source_key="duckduckgo", outcome="empty",
+            reason_code="search_no_results")
     lines = [f"search {text!r}: {len(rows)} result(s)" + (" [cached]" if hit else "")]
     for i, row in enumerate(rows, 1):
         lines.append(f"{i}. {row['title']}")
         lines.append(f"   {row['url']}")
         if row.get("snippet"):
             lines.append(f"   {row['snippet']}")
-    return utils.finalize("\n".join(lines))
+    return capture.annotate(
+        utils.finalize("\n".join(lines)), source_key="duckduckgo",
+        outcome="success", reason_code="search_results")
 
 
 _DOMAIN_LABEL_RE = re.compile(
@@ -464,9 +479,14 @@ def wayback_urls(domain: str, limit: int = 50) -> str:
     entries = data.get("entries") or []
     suffix = " [cached]" if hit else ""
     if not entries:
-        return f"no archived URLs found for {name}{suffix}"
+        return capture.annotate(
+            f"no archived URLs found for {name}{suffix}",
+            source_key="wayback", outcome="empty",
+            reason_code="wayback_no_urls")
     lines = [f"Wayback URLs for {name}: {len(entries)} unique{suffix}"]
     for entry in entries:
         status = entry.get("status") or "?"
         lines.append(f"- {entry['timestamp']} [{status}] {entry['url']}")
-    return utils.finalize("\n".join(lines))
+    return capture.annotate(
+        utils.finalize("\n".join(lines)), source_key="wayback",
+        outcome="success", reason_code="wayback_urls")
