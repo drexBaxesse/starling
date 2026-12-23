@@ -56,6 +56,34 @@ All notable changes to Starling are documented here, following
 - Dependency ranges pinned in `requirements.txt` and `pyproject.toml`;
   `mcp` capped to the 1.x line (`>=1.2.0,<2.0.0`) — see Fixed.
 
+- **Phase 1B hardening (negative evidence, outbound HTTP, transport/audit,
+  JSON safety, docs alignment):**
+  - Transient failures are never cached as negative intelligence: DNS
+    NOERROR/NXDOMAIN vs SERVFAIL/timeout handling in `dns_lookup`,
+    partial-failure caching in `domain_permutations`, failed `ip_geo`
+    responses, incomplete `username_search` probes, and `robots_txt`
+    429/5xx responses all return errors without poisoning TTL cache.
+  - New `netguard.py` shared hardened HTTP layer used by all direct provider
+    clients: URL validation, validation of every resolved IPv4/IPv6 answer,
+    connection pinning against DNS rebinding, preserved TLS SNI/certificate
+    verification and `Host`, manual bounded redirect revalidation,
+    cross-origin credential stripping, proxy-env bypass resistance, and
+    streaming/Content-Length byte caps. `web_search`'s third-party `ddgs`
+    transport is documented as the sole bounded exception.
+  - Unified MCP dispatch: official SDK and raw JSON-RPC fallback share schema
+    validation, argument redaction, error conversion and prompt behavior;
+    raw JSON-RPC errors are redacted. Tool/prompt dispatches append sanitized
+    best-effort rows to the Phase 1A append-only `audit_log` (transport, safe
+    argument key names, outcome/reason only; never values or secrets).
+  - Structured JSON safety: `correlation.export_graph(format="json")` and
+    `utils.fmt_json()` no longer truncate mid-document; oversized output uses
+    valid bounded JSON envelopes with truncation/count metadata, preserving
+    Unicode and escaping.
+  - Fixed DMARC `aspf` tag typo (`aspim`); removed misleading SecurityTrails
+    status reporting and docs while preserving legacy secret parsing/redaction.
+    Updated README/SECURITY/.env.example for implemented limits, pinned HTTP
+    transport, audit logging and the `ddgs` transport limitation.
+
 ### Fixed
 
 - **MCP client compatibility:** unbounded `mcp>=1.2.0` installed the 2.x SDK,

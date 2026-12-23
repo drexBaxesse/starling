@@ -56,7 +56,6 @@ _SERVICE_LOOKUP_NAMES = {
     "hibp": ("hibp", "haveibeenpwned", "HIBP", "HAVEIBEENPWNED"),
     "shodan": ("shodan", "SHODAN"),
     "github": ("github", "GITHUB"),
-    "securitytrails": ("securitytrails", "SECURITYTRAILS"),
 }
 
 
@@ -144,7 +143,6 @@ def starling_status() -> str:
         ("virustotal (VT)", "vt"),
         ("github (higher rate limits)", "github"),
         ("haveibeenpwned (HIBP)", "hibp"),
-        ("securitytrails", "securitytrails"),
     ]
     lines = [
         f"starling {SERVER_VERSION} status",

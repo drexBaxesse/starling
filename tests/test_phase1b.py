@@ -937,6 +937,19 @@ class DispatchAuditTests(unittest.TestCase):
             {json.loads(row[5])["transport"] for row in rows},
             {"sdk", "jsonrpc"})
 
+    def test_securitytrails_not_reported_but_legacy_secret_still_redacted(self):
+        legacy = "legacy-securitytrails-secret-773"
+        os.environ["STARLING_SECURITYTRAILS_KEY"] = legacy
+        status = self.server.starling_status()
+        self.assertNotIn("securitytrails", status.lower())
+        self.assertNotIn(legacy, status)
+        self.assertEqual(utils.secrets.get("securitytrails"), legacy)
+        self.assertNotIn("securitytrails", utils.secrets.status())
+        redacted = utils.finalize(f"legacy value {legacy} remains scrubbed")
+        self.assertNotIn(legacy, redacted)
+        self.assertIn("[REDACTED]", redacted)
+        self.assertNotIn(legacy, utils.fmt_json({"legacy": legacy}))
+
     def test_audit_failure_never_breaks_dispatch_and_audit_redacts_values(self):
         original = self.correlation.audit_event
 

@@ -1085,7 +1085,8 @@ class NewDomainToolTests(unittest.TestCase):
             "_spf.example.net": ["v=spf1 ip4:192.0.2.0/24 include:example.com -all"],
             "_dmarc.example.com": [
                 "v=DMARC1; p=reject; sp=reject; rua=mailto:dmarc@example.com; "
-                "ruf=mailto:dmarc-relay@example.com; pct=100"
+                "ruf=mailto:dmarc-relay@example.com; pct=100; "
+                "adkim=s; aspf=strict"
             ],
             "default._domainkey.example.com": ["v=DKIM1; k=rsa; p=MIGfMA0GCSqGSIb3"],
         }
@@ -1100,6 +1101,9 @@ class NewDomainToolTests(unittest.TestCase):
         self.assertIn("p=reject", out)
         self.assertIn("rua=mailto:dmarc@example.com", out)
         self.assertIn("ruf=mailto:dmarc-relay@example.com", out)
+        self.assertIn("adkim=s", out)
+        self.assertIn("aspf=strict", out)
+        self.assertNotIn("aspim", out)
         self.assertIn("default._domainkey.example.com", out)
         self.assertIn("public key present", out)
         self.assertIn("google", out)  # reported as missing, not invented

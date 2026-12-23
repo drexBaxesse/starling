@@ -29,8 +29,9 @@ host). It is not a network service and exposes no listening port.
 
 **Assets**
 
-- Optional upstream API keys (Shodan, VirusTotal, GitHub, HIBP,
-  SecurityTrails) configured server-side;
+- Optional upstream API keys (Shodan, VirusTotal, GitHub, HIBP) configured
+  server-side; legacy SecurityTrails key variables are still parsed and
+  redacted for compatibility if already present;
 - investigation data in SQLite (`data/starling_cache.db`,
   `data/starling_entities.db`) and generated dossiers (`reports/`);
 - the operator's machine/network position the server runs with.
@@ -52,23 +53,47 @@ host). It is not a network service and exposes no listening port.
 - **Fetched content is untrusted data.** HTML is stripped, control
   characters removed, output hard-capped (`STARLING_MAX_CHARS`), and
   instructions inside pages are never followed by Starling itself.
-- **SSRF.** Non-HTTP(S) schemes, embedded credentials, `localhost`,
-  `*.local`/`*.internal`, private/loopback/link-local/CGNAT/reserved IP
-  literals (including legacy encodings like `2130706433`, `0x7f000001`,
-  `0177.0.0.1`) and hostnames resolving to non-public addresses are refused.
-  Redirects are followed manually, re-validating every hop, with streamed
-  body caps.
-  > **Known caveat — DNS-rebinding TOCTOU:** the guard resolves a hostname
-  > before connecting; a rebinding attacker can answer differently on the
-  > second lookup. Run Starling on a segmented host / container and never
-  > expose it to untrusted callers.
+- **SSRF and DNS pinning.** Direct provider HTTP goes through `netguard.py`.
+  Non-HTTP(S) schemes, embedded credentials, `localhost`,
+  `*.local`/`*.internal`, private/loopback/link-local/CGNAT/reserved/
+  multicast/unspecified/IPv4-mapped/NAT64 addresses (including legacy encodings
+  like `2130706433`, `0x7f000001`, `0177.0.0.1`) and hostnames with *any*
+  non-public answer are refused. Every resolved IPv4/IPv6 address is
+  validated once; sockets connect directly to a validated address, so DNS
+  cannot be rebound between validation and connection. TLS SNI/certificate
+  verification and the original `Host` header are preserved. Redirects are
+  manual and revalidated every hop (max 5), sensitive headers are stripped
+  cross-origin, cookies are not replayed, proxy env/.netrc are ignored, and
+  bodies are capped while streaming (2,000,000 bytes; oversized
+  `Content-Length` refused up front).
+  > **Bounded exception — `web_search` / `ddgs`:** the third-party `ddgs`
+  > (`primp`) search stack has its own transport and cannot be pinned by
+  > `netguard.py`. The tool accepts only a bounded search query (no arbitrary
+  > URL), caps results at 25, uses certificate verification, and has a 10 s
+  > timeout. Treat `ddgs` as a trusted, pinned dependency.
 - **Zero-leak secrets.** Keys load server-side from
   `STARLING_<SERVICE>_KEY`, `STARLING_<SERVICE>_KEY_FILE`, or the project
   `.env` (in that precedence). They are never MCP tool parameters, are sent
   in headers where the upstream allows it, and are scrubbed by
-  `utils.redact_secrets()` from `finalize()` output, `[error]` strings, and
-  deep-redacted before any SQLite cache write. `starling_status()` reports
-  booleans only. Reports are redacted before writing to disk.
+  `utils.redact_secrets()` from `finalize()` output, `[error]` strings, raw
+  JSON-RPC error messages, structured JSON escaping, and deep-redacted before
+  any SQLite cache write. `starling_status()` reports booleans only; legacy
+  SecurityTrails key variables remain redacted but are no longer reported as
+  an active integration. Reports are redacted before writing to disk.
+- **Unified MCP dispatch and audit.** Official SDK v1/v2, raw JSON-RPC
+  fallback and direct Python `run_tool`/`run_prompt` all use one dispatcher
+  with identical schema validation, argument-value-free errors and redaction.
+  Tool/prompt dispatches append sanitized audit events to the Phase 1A
+  `audit_log` table. Audit detail records transport, safe argument key names
+  (only keys advertised in the tool schema), outcome and reason/error type;
+  argument values, URLs with credentials, unknown caller-supplied names and
+  secret values are never logged. Audit persistence is best-effort and cannot
+  break tool execution.
+- **Structured JSON safety.** `export_graph(format="json")` and
+  `utils.fmt_json()` sanitize before serialization and never apply mid-string
+  truncation. Oversized documents use valid bounded JSON envelopes
+  (`truncated`, totals/omissions or escaped preview) within
+  `STARLING_MAX_CHARS`, preserving Unicode and escaping.
 - **Subprocess.** `username_search` may invoke a locally installed
   `sherlock`/`maigret` binary resolved via `shutil.which`, always as an argv
   list (never `shell=True`) with a timeout. No other tool executes code.
@@ -84,8 +109,9 @@ host). It is not a network service and exposes no listening port.
   UPDATE/DELETE); corrections supersede earlier records. Tool transport is
   not wired to automatic evidence promotion: automatic capture stores raw
   observations, and only an explicit service call creates an unverified
-  assertion or references a successful tool observation. Transient errors
-  cannot support observation evidence. `corroborated`/`verified` assessments
+  assertion or references a successful tool observation. Transient DNS/HTTP
+  errors cannot support negative evidence or be cached as missing
+  observations. `corroborated`/`verified` assessments
   require at least two eligible independence groups from the versioned
   source-policy table (`source_policy`); distinct provider names from the
   same group (for example `crt.sh` and `certspotter`) count once. Secrets
@@ -133,8 +159,10 @@ host). It is not a network service and exposes no listening port.
 - **Outbound calls** go only to the documented public sources (crt.sh,
   RIPEstat, Shodan InternetDB/API, RDAP, Gravatar, GitHub, HIBP, VirusTotal,
   Wayback CDX, DuckDuckGo, and the curated username-probe sites), spaced by
-  a per-host rate limiter. The server is read-only against targets: no
-  authentication, brute force, or exploitation.
+  a per-host rate limiter. Direct provider HTTP is validated and DNS-pinned by
+  `netguard.py`; `web_search` uses the bounded third-party `ddgs` transport
+  noted above. The server is read-only against targets: no authentication,
+  brute force, or exploitation.
 
 ## Scope
 

@@ -370,7 +370,7 @@ def email_security(domain: str) -> str:
     tags = dmarc.get("tags") or {}
     if dmarc.get("present"):
         parts = [f"p={tags.get('p', '?')}"]
-        for tag in ("sp", "rua", "ruf", "pct", "adkim", "aspim"):
+        for tag in ("sp", "rua", "ruf", "pct", "adkim", "aspf"):
             if tags.get(tag):
                 parts.append(f"{tag}={tags[tag]}")
         lines.append(f"- DMARC: present ({', '.join(parts)})")

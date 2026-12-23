@@ -220,9 +220,15 @@ class Secrets:
         return self.has(service)
 
     def status(self):
-        """Boolean configured/not-configured map. Never includes values."""
+        """Boolean configured/not-configured map. Never includes values.
+
+        SecurityTrails is parsed/redacted for legacy compatibility but has no
+        active integration, so it is not advertised in status maps.
+        """
         out = {}
         for canonical in KNOWN_SERVICES:
+            if canonical == "SECURITYTRAILS":
+                continue
             out[canonical.lower()] = self.has(canonical)
         # Friendly long-form aliases point at the same boolean.
         out["virustotal"] = out.get("vt", False)

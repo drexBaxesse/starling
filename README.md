@@ -89,8 +89,25 @@ prefix/ASN above are samples — real output comes from the live sources.
   three built-in MCP prompts (`domain_triage`, `ip_enrichment`,
   `robin_handoff`) teach the chaining workflow.
 - **Honest negative evidence.** NXDOMAIN/404-style definitive answers are
-  cached; timeouts, SERVFAIL and upstream 404/5xx overloads are returned as
-  `[error]` and never cached as *"nothing exists"*.
+  cached; timeouts, SERVFAIL, incomplete probes and upstream 404/5xx overloads
+  are returned as `[error]` and never cached as *"nothing exists"*.
+- **Hardened outbound HTTP.** Direct provider requests go through
+  `netguard.py`: URLs and every resolved IPv4/IPv6 answer are validated
+  (private, loopback, link-local, CGNAT, reserved, multicast, IPv4-mapped and
+  NAT64 refused); sockets are pinned to validated addresses; TLS keeps the
+  original SNI/certificate verification and `Host` header; redirects are
+  manually revalidated with cross-origin credential stripping; environment
+  proxies are ignored; and response bodies are byte-capped. The third-party
+  `ddgs` search client is the one bounded exception (see Web).
+- **Unified MCP dispatch + audit log.** The official SDK and raw JSON-RPC
+  fallback share the same validation, redaction and error path. Every
+  tool/prompt call appends a sanitized row to the Phase 1A append-only
+  `audit_log` table (transport, safe argument key names and outcome only —
+  never argument values or secret material).
+- **Structured JSON safety.** `export_graph(format="json")` and
+  `utils.fmt_json()` never truncate a JSON document mid-string; oversized
+  output becomes a valid bounded envelope with explicit truncation/count
+  metadata, preserving Unicode and escaping correctly.
 - **Phase 1A evidence foundation (storage only).** Versioned SQLite
   migrations (`PRAGMA user_version`, recorded checksums), inventoried
   pre-migration backups under `data/backups/`, append-only observations /
@@ -137,13 +154,14 @@ prefix/ASN above are samples — real output comes from the live sources.
 | File | Role |
 |---|---|
 | `server.py` | MCP registration (SDK v1/v2 + dependency-free JSON-RPC fallback), `--list`, `--modules`, prompts, `starling_status` |
-| `utils.py` | Output sanitizers + hard cap, `Secrets` loader, `redact_secrets()`, per-host rate limiter, path resolution |
+| `utils.py` | Output sanitizers + hard cap, `Secrets` loader, `redact_secrets()`, per-host rate limiter, valid-JSON formatting, path resolution |
+| `netguard.py` | Hardened outbound HTTP: URL/DNS validation, pinned sockets, TLS/Host preservation, redirect revalidation, byte caps |
 | `cache.py` | SQLite TTL response cache (values deep-redacted before write) |
 | `correlation.py` | Entity graph (per-case), pivot suggestions, Mermaid/JSON export, Markdown reports |
 | `modules/domain_recon.py` | crt.sh, DNS, WHOIS, SPF/DMARC/DKIM, typo permutations |
 | `modules/ip_intel.py` | Geolocation, Shodan InternetDB (+optional full API), PTR, RDAP, RIPEstat BGP, VirusTotal |
 | `modules/identity_recon.py` | Email validation/Gravatar, username search, GitHub OSINT, HIBP |
-| `modules/web_osint.py` | HTTP fingerprint, metadata, robots.txt, search, Wayback CDX |
+| `modules/web_osint.py` | HTTP fingerprint, metadata, robots.txt, search (`ddgs` third-party transport), Wayback CDX |
 
 `data/` (SQLite DBs) and `reports/` are created at runtime and git-ignored.
 All dependencies are optional at import time; a missing one disables only its
@@ -320,8 +338,7 @@ a tool, and they are handled under a strict zero-leak policy:
 **Loading (server-side only, in precedence order)**
 
 1. `STARLING_<SERVICE>_KEY` environment variable (e.g. `STARLING_SHODAN_KEY`,
-   `STARLING_VT_KEY`, `STARLING_GITHUB_KEY`, `STARLING_HIBP_KEY`,
-   `STARLING_SECURITYTRAILS_KEY`);
+   `STARLING_VT_KEY`, `STARLING_GITHUB_KEY`, `STARLING_HIBP_KEY`);
 2. `STARLING_<SERVICE>_KEY_FILE` — Docker/systemd-style file secret whose
    first line is the key;
 3. the project `.env` fallback (`<PROJECT_DIR>/.env`), consulted only for
@@ -355,9 +372,13 @@ and `*.key` are git-ignored.
 | VirusTotal | `STARLING_VT_KEY` | registers `virustotal_lookup` (unregistered otherwise) |
 | GitHub | `STARLING_GITHUB_KEY` | `github_osint` sends `Authorization: Bearer …` (higher limits) |
 | HIBP | `STARLING_HIBP_KEY` | registers `hibp_lookup` (unregistered otherwise) |
-| SecurityTrails | `STARLING_SECURITYTRAILS_KEY` | reported by `starling_status` |
 
-Blank/absent everywhere = the free keyless path, untouched. Sample
+Blank/absent everywhere = the free keyless path, untouched. Legacy
+`STARLING_SECURITYTRAILS_KEY` / `*_KEY_FILE` values remain recognized for
+backward-compatible parsing and redaction, but SecurityTrails is not an
+active integration and is not advertised by `starling_status` or any tool.
+
+Sample
 `starling_status` output (booleans only — values, prefixes and lengths are
 never shown):
 
@@ -369,7 +390,6 @@ starling 0.1.0 status
 - virustotal (VT): not configured
 - github (higher rate limits): not configured
 - haveibeenpwned (HIBP): not configured
-- securitytrails: not configured
 - secret values are server-side only and are never returned here
 ```
 
@@ -420,13 +440,30 @@ Private, loopback, link-local, CGNAT and reserved addresses are rejected.
 | `http_fingerprint(url)` | Status chain, server/CDN/security headers, CMS hints | ✅ | 6 h |
 | `page_metadata(url)` | Title, description, canonical/OG tags, outbound links, emails | ✅ | 6 h |
 | `robots_txt(url)` | Allow/disallow rules and sitemaps | ✅ | 6 h |
-| `web_search(query, max_results=10)` | DuckDuckGo discovery | ✅ | 1 h |
+| `web_search(query, max_results=10)` | DuckDuckGo discovery via bounded `ddgs` (results capped at 25, 10 s timeout) | ✅ | 1 h |
 | `wayback_urls(domain, limit=50)` | Deduped Internet Archive CDX URLs with timestamps/status | ✅ | 24 h |
 
-The HTTP layer rejects non-HTTP schemes and refuses `localhost`, `*.local`,
-`*.internal`, private/reserved IP literals (including legacy encodings), and
-hostnames resolving to non-public addresses. Redirects are followed manually
-so every hop is re-validated; bodies are streamed under hard size caps.
+All direct provider HTTP calls (`http_fingerprint`, `page_metadata`,
+`robots_txt`, `wayback_urls`, crt.sh, RDAP/geo/BGP, GitHub, HIBP, VirusTotal,
+username probes) use `netguard.py`. It rejects non-HTTP schemes, embedded URL
+credentials, `localhost`, `*.local`, `*.internal`, private/reserved IP
+literals (including legacy numeric forms), and any hostname whose resolved
+IPv4 **or** IPv6 answers include a non-public address (private, loopback,
+link-local, CGNAT, reserved, multicast, unspecified, IPv4-mapped IPv6 or
+NAT64). DNS is resolved once and the socket is connected to a validated
+address, preventing DNS-rebinding TOCTOU. TLS SNI/certificate verification and
+the `Host` header still use the original hostname. Redirects are followed
+manually (max 5) with full re-validation, credential headers are stripped
+after a cross-origin hop, cookies are not replayed, and bodies are capped
+while streaming (2,000,000 bytes by default; explicit `Content-Length` over
+the cap is refused before reading).
+
+> **`ddgs` transport exception:** `web_search` delegates to the third-party
+> `ddgs` library (`primp`), whose own HTTP stack is not `netguard` and
+> therefore cannot be DNS-pinned by Starling. The tool only accepts a search
+> query (not an arbitrary URL), caps results at 25, uses a 10 s timeout with
+> certificate verification, and is intended for discovery of public search
+> results. Treat `ddgs` as a pinned/trusted dependency and review its updates.
 
 ### Correlation — `correlation.py` + core
 
@@ -437,7 +474,7 @@ so every hop is re-validated; bodies are streamed under hard size caps.
 | `list_entities(entity_type="", limit=100, case="default")` | Newest first, per case | — |
 | `get_investigation_graph(limit=200, case="default")` | Markdown nodes/edges view per case | — |
 | `suggest_pivots(case="default", limit=15)` | Prioritized unexplored indicators + recommended next calls | — |
-| `export_graph(format="mermaid", case="default")` | Mermaid `graph TD` or structured JSON (nodes, edges, confidence, provenance) | — |
+| `export_graph(format="mermaid", case="default")` | Mermaid `graph TD` or valid bounded JSON (`truncated`, `node_count`/`edge_count` + omitted counts when capped) | — |
 | `generate_report(title, limit=500, case="default")` | Writes `reports/starling_<UTC>.md` (redacted), returns preview | — |
 | `cache_stats()` | Live/expired cache counters | — |
 | `starling_status()` | Configured/not-configured per optional integration (booleans only) | — |
@@ -463,12 +500,17 @@ paths resolve against the project directory, not the process CWD.
 | `STARLING_BACKUP_RETENTION_DAYS` | `7` | automatic backup retention window |
 | `STARLING_BACKUP_MAX` | `5` | recent automatic backups retained |
 | `STARLING_REPORT_DIR` | `reports/` | dossier output |
-| `STARLING_MAX_CHARS` | `3500` | hard cap per tool response |
+| `STARLING_MAX_CHARS` | `3500` | hard cap per text response; structured JSON switches to a valid truncated envelope |
 | `STARLING_LIST_CAP` | `100` | default list truncation |
 | `STARLING_MODULES` | *(all)* | comma-separated subset, e.g. `domain,ip,correlation` |
 | `STARLING_MIN_INTERVAL` | `0.35` | per-host minimum seconds between public-API calls |
 | `STARLING_ENV_FILE` | `<PROJECT_DIR>/.env` | alternate dotenv location |
 | `STARLING_<SERVICE>_KEY[_FILE]` | — | optional API keys (see Secret Hygiene) |
+
+Outbound hardened HTTP defaults (internal, not env-tuned): 20 s request
+timeout, 2,000,000-byte response cap, 5 redirects; proxy environment
+variables and `.netrc` are ignored. The third-party `ddgs` search client is
+the sole bounded exception described under Web above.
 
 ## Local Model Ergonomics
 
@@ -524,29 +566,46 @@ graph tool/report/export accepts the same `case` argument.
 - **Atomic tools only.** No tool performs a full scan; the model chooses the
   next call. Per-host rate limiting spaces chained public calls (crt.sh,
   DuckDuckGo, Wayback, GitHub, RIPEstat) to avoid burst throttling.
-- **Context protection.** Responses pass through `utils.finalize()`: markup
-  and control characters stripped, whitespace normalized, secrets redacted,
-  output capped with an explicit truncation marker.
+- **Context protection.** Text responses pass through `utils.finalize()`:
+  markup and control characters stripped, whitespace normalized, secrets
+  redacted, output capped with an explicit truncation marker. Structured
+  JSON paths keep valid JSON and use a bounded envelope instead of mid-string
+  truncation.
 - **Zero-leak secrets.** Keys are server-side only (env / `*_KEY_FILE` /
   `.env`), never tool parameters, header-preferred in transit, sanitized out
-  of exception strings, and deep-redacted before any SQLite write.
+  of exception strings and JSON-RPC error messages, and deep-redacted before
+  any SQLite write. Legacy SecurityTrails key variables remain redacted even
+  though the integration is no longer reported.
 - **Errors are data, not crashes.** Upstream failures become `[error]`
-  strings; timeouts/404/5xx from public sources are never cached as empty
-  results.
-- **SSRF hardening.** URL tools validate scheme, credentials, host suffixes
-  and resolved addresses, re-validate every redirect hop, and stream bodies
-  under byte caps. (DNS-rebinding TOCTOU remains theoretically possible —
-  run the server on a segmented host, not exposed to untrusted callers.)
+  strings; timeouts, SERVFAIL, incomplete probes and 404/5xx/429 overloads
+  from public sources are never cached as empty/negative results. Only
+  definitive NXDOMAIN/NoAnswer/404 responses are cached.
+- **SSRF hardening.** `netguard.py` validates scheme, credentials, host
+  suffixes and every resolved IPv4/IPv6 address, pins connections to the
+  validated DNS answers (no second lookup), preserves TLS SNI/certificate
+  verification and `Host`, re-validates every redirect hop, strips
+  credential headers cross-origin, ignores proxy env, and streams bodies
+  under byte caps. `web_search` via the third-party `ddgs` stack is the one
+  documented exception and accepts only a bounded search query.
+- **Transport equivalence and audit.** Official SDK (v1/v2), raw JSON-RPC
+  fallback and direct Python `run_tool`/`run_prompt` all pass through
+  `dispatch_tool`/`dispatch_prompt`: identical schema validation, redacted
+  errors, and best-effort sanitized audit rows (transport, safe schema key
+  names, outcome, reason/error type — never argument values or secrets) in
+  the append-only `audit_log` table. Audit write failure never breaks a call.
+- **Provenance-safe JSON/RPC errors.** Raw JSON-RPC unknown-prompt/method
+  errors and all tool errors are passed through `redact_secrets()` before
+  reaching the client.
 - **Heuristics are labelled.** Username probes and technology hints indicate
   page existence or textual matches, not ownership or certainty.
 - **Local by default.** Results live in SQLite under the project directory.
   Nothing is uploaded; no key is required to run.
 - **Evidence integrity.** Observations, evidence, assessments, assessment
-  sources, source-policy rows and the audit log are append-only via SQLite
-  triggers; corrections create new superseding records. Cross-case links and
-  mixed-case evidence are rejected by composite constraints and triggers.
-  Stored database/backup/report files use owner-only permissions (`0600`/
-  `0700`). Secrets are stripped recursively before persistence and the
+  sources, source-policy rows and dispatch audit rows are append-only via
+  SQLite triggers; corrections create new superseding records. Cross-case
+  links and mixed-case evidence are rejected by composite constraints and
+  triggers. Stored database/backup/report files use owner-only permissions
+  (`0600`/`0700`). Secrets are stripped recursively before persistence and the
   sanitizer fails closed: a sanitization error aborts the write. Hashes cover
   sanitized stored content, never raw unsanitized responses. See
   `SECURITY.md` for the migration, backup inventory, rollback and recovery
@@ -569,7 +628,11 @@ JSON-RPC framing. Phase 1A adds regression coverage for fresh/legacy/WAL
 migrations, interrupted-migration rollback, simultaneous migration attempts,
 backup inventory/retention, immutable evidence triggers, source-independence
 policy enforcement, raw-database secret scans, fail-closed sanitization,
-investigation isolation and concurrent writes.
+investigation isolation and concurrent writes. Phase 1B/1C adds transient
+negative-evidence caching regressions, `netguard` validation/pinning/TLS/
+redirect/byte-cap tests, SDK↔raw JSON-RPC dispatch/redaction/audit parity,
+bounded valid-JSON export tests (oversized/Unicode/tiny limits), and the
+DMARC `aspf` regression.
 
 ## Verification & Self-Audit
 
