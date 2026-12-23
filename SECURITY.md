@@ -198,6 +198,8 @@ git ls-files | grep -E '(^|/)\.env($|\.)|(^|/)[^/]+\.key$' | grep -v '\.env\.exa
 ```
 
 In CI, `security-scan.yml` additionally runs the AgentAvow MCP security
-scan (`fail_on: do_not_connect`) and uploads the static report as a
-workflow artifact tied to the commit; `ci.yml` runs tests, `ruff`, `mypy`,
-and coverage on Python 3.10–3.12.
+scan (`fail_on: do_not_connect`) and the static fallback check without
+`continue-on-error`, uploading the report as a workflow artifact tied to the
+commit. `ci.yml` runs `pip-audit --strict`, SDK and raw JSON-RPC client
+verification, offline tests, `ruff`, `mypy`, and coverage on Python
+3.10–3.12. All workflow Actions are pinned to full commit SHAs.

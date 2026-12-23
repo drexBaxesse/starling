@@ -9,8 +9,11 @@ Codex CLI / local MCP hosts launch it), performs ``initialize`` +
 
 * the handshake succeeds and the expected tools/prompts are advertised,
 * a dummy Shodan key planted in the *server* environment is reported only
-  as ``configured`` — its value never appears in tool schemas or output,
-* no tool schema accepts a key/secret/token/password parameter.
+  as ``configured`` — its value never appears in tool schemas, output, or
+  a rejected-argument error,
+* no tool schema accepts a key/secret/token/password parameter,
+* invalid arguments are rejected identically through the SDK and raw JSON-RPC
+  transports (unified dispatch validation + secret redaction).
 
 Two transports are exercised: the official ``mcp`` SDK client when it is
 importable (the primary path real clients use), and -- with ``--raw`` (or
@@ -18,8 +21,9 @@ when the SDK is unavailable) the dependency-free JSON-RPC fallback loop,
 forced by shadowing the ``mcp`` package in the child process.
 
 Usage:
-    .venv/bin/python scripts/verify_clients.py            # SDK, else raw
-    .venv/bin/python scripts/verify_clients.py --raw      # fallback loop
+    .venv/bin/python scripts/verify_clients.py              # SDK, else raw
+    .venv/bin/python scripts/verify_clients.py --require-sdk  # fail if no SDK
+    .venv/bin/python scripts/verify_clients.py --raw       # fallback loop
     .venv/bin/python scripts/verify_clients.py --timeout 60
 
 Exit code 0 means every check passed. No real API keys are needed or read:
@@ -126,6 +130,15 @@ async def _sdk_run(python, server, timeout):
         for block in (result.content or []):
             text += getattr(block, "text", "") or ""
         problems += check_status_text(text)
+        bad = await asyncio.wait_for(
+            session.call_tool("starling_status", {"bogus": DUMMY_SECRET}),
+            timeout)
+        bad_text = "".join(
+            getattr(block, "text", "") or "" for block in (bad.content or []))
+        if not bad.isError or "bad arguments" not in bad_text:
+            problems.append("SDK rejected-argument call did not return an error")
+        if DUMMY_SECRET in bad_text:
+            problems.append("SDK validation error leaked dummy secret value")
         try:
             prompts = await asyncio.wait_for(session.list_prompts(), timeout)
             prompt_names = {p.name for p in prompts.prompts}
@@ -225,8 +238,19 @@ def run_raw(python, server, timeout):
             problems.append(f"raw starling_status call failed: {str(called)[:200]}")
         else:
             problems += check_status_text(text)
-        send({"jsonrpc": "2.0", "id": 4, "method": "shutdown", "params": {}})
-        recv(4)
+        send({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+            "name": "starling_status", "arguments": {"bogus": DUMMY_SECRET}}})
+        bad_reply = recv(4) or {}
+        bad_result = bad_reply.get("result") or {}
+        bad_content = bad_result.get("content") or []
+        bad_text = "\n".join(
+            str(c.get("text", "")) for c in bad_content if isinstance(c, dict))
+        if not bad_result.get("isError") or "bad arguments" not in bad_text:
+            problems.append("raw rejected-argument call did not return an error")
+        if DUMMY_SECRET in json.dumps(bad_reply):
+            problems.append("raw validation error leaked dummy secret value")
+        send({"jsonrpc": "2.0", "id": 5, "method": "shutdown", "params": {}})
+        recv(5)
         return problems
     finally:
         try:
@@ -243,6 +267,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--raw", action="store_true",
                         help="force the JSON-RPC fallback transport")
+    parser.add_argument("--require-sdk", action="store_true",
+                        help="fail instead of falling back when mcp SDK is absent")
     parser.add_argument("--timeout", type=int, default=30,
                         help="per-request timeout in seconds (default 30)")
     parser.add_argument("--python", default=sys.executable,
@@ -264,6 +290,9 @@ def main(argv=None):
         if available:
             mode = "sdk"
             print("[verify] MCP SDK client mode")
+        elif args.require_sdk:
+            print("FAIL (sdk): mcp SDK is not importable and --require-sdk was set")
+            return 1
         else:
             print("[verify] mcp SDK not importable; falling back to raw mode")
             problems = run_raw(args.python, server, args.timeout)
@@ -274,8 +303,9 @@ def main(argv=None):
         for problem in problems:
             print(f"  - {problem}")
         return 1
-    print(f"PASS ({mode}): initialize + tools/list + starling_status OK, "
-          "booleans only, no dummy-secret leakage, no secret tool parameters")
+    print(f"PASS ({mode}): initialize + tools/list + starling_status + "
+          "validation/redaction parity OK, booleans only, no dummy-secret "
+          "leakage, no secret tool parameters")
     return 0
 
 

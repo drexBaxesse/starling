@@ -1133,3 +1133,41 @@ class JsonExportTests(unittest.TestCase):
         sensitive = json.loads(utils.fmt_json(
             {"connection": {"api_key": "arbitrary-hidden-value"}}, limit=10000))
         self.assertEqual(sensitive["connection"]["api_key"], "[REDACTED]")
+
+
+class WorkflowHardeningTests(unittest.TestCase):
+    """Guard Stage 6 CI supply-chain and gating invariants offline."""
+
+    def _workflow(self, name):
+        path = os.path.join(PROJECT, ".github", "workflows", name)
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_all_workflow_actions_are_pinned_to_full_commit_shas(self):
+        import re
+        use_re = re.compile(r"^\s*(?:-\s*)?uses:\s*([^#\s]+)(.*)$")
+        for name in ("ci.yml", "security-scan.yml"):
+            text = self._workflow(name)
+            uses = [m for m in (use_re.match(line) for line in text.splitlines()) if m]
+            self.assertGreaterEqual(len(uses), 1, name)
+            for match in uses:
+                ref = match.group(1)
+                action, sep, version = ref.partition("@")
+                self.assertTrue(sep and action and version, f"{name}: unpinned {ref}")
+                self.assertRegex(
+                    version, r"^[0-9a-f]{40}$",
+                    f"{name}: {action} is not pinned to a full commit SHA")
+                self.assertIn("#", match.group(2),
+                              f"{name}: pinned action lacks version comment")
+
+    def test_security_checks_cannot_silently_pass_and_ci_runs_gates(self):
+        scan = self._workflow("security-scan.yml")
+        self.assertNotIn("continue-on-error", scan)
+        self.assertIn("scripts/security_check.py", scan)
+        ci = self._workflow("ci.yml")
+        self.assertIn("pip-audit --strict -r requirements.txt", ci)
+        self.assertIn("scripts/verify_clients.py --require-sdk", ci)
+        self.assertIn("scripts/verify_clients.py --raw", ci)
+        self.assertIn("unittest discover -s tests", ci)
+        self.assertIn("ruff check .", ci)
+        self.assertIn("mypy", ci)

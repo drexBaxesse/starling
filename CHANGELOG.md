@@ -83,6 +83,13 @@ All notable changes to Starling are documented here, following
     status reporting and docs while preserving legacy secret parsing/redaction.
     Updated README/SECURITY/.env.example for implemented limits, pinned HTTP
     transport, audit logging and the `ddgs` transport limitation.
+- **Phase 1C CI hardening:** pinned every GitHub Action in `ci.yml` and
+  `security-scan.yml` to a verified immutable full commit SHA (with version
+  comments), removed `continue-on-error` from the static security check so
+  failures gate the workflow, added strict `pip-audit` and SDK + raw JSON-RPC
+  client verification (`verify_clients.py --require-sdk` / `--raw`, including
+  rejected-argument redaction checks) to CI, and aligned README/SECURITY/
+  CHANGELOG with the 149-test offline suite and current verification flow.
 
 ### Fixed
 

@@ -14,24 +14,23 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: AgentAvow MCP security scan
-        uses: AgentAvow/AgentAvow/github-action@main
+        uses: AgentAvow/AgentAvow/github-action@9d7c7443e4ac48efa347f0ea59726723631cdf5b # main 2026-12-22
         with:
           fail_on: do_not_connect
           comment_on_pr: true
 
       # Fallback static audit: stdlib-only, runs on the bare runner python,
-      # and always produces the report artifact even if the scan above fails.
+      # always produces the report artifact, and fails the job on FAIL findings.
       - name: Static fallback check (scripts/security_check.py)
         if: always()
-        continue-on-error: true
         run: python3 scripts/security_check.py --out-dir security-artifacts
 
       - name: Upload static security report artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: security-report-${{ github.sha }}
           path: security-artifacts/

@@ -640,23 +640,29 @@ Don't trust — verify, locally or in CI. No API keys are required for any
 of this.
 
 - **CI** (`ci.yml`, badge at top): offline unit tests on Python 3.10/3.11/
-  3.12, `ruff check`, `mypy`, and coverage (`coverage run` + `coverage
-  report` written to the Actions **step summary** of each matrix job).
+  3.12, `pip-audit --strict -r requirements.txt`, SDK and raw JSON-RPC
+  client verification (`verify_clients.py --require-sdk` and `--raw`),
+  `ruff check`, `mypy`, and coverage (`coverage run` + `coverage report`
+  written to the Actions **step summary** of each matrix job).
 - **Security scan** (`security-scan.yml`): AgentAvow MCP scan
   (`fail_on: do_not_connect`, comments on PRs) **plus** the stdlib fallback
-  `scripts/security_check.py`; its Markdown/JSON report uploads as a
-  workflow artifact named `security-report-<commit-sha>` on every run —
-  open the run's **Artifacts** section to inspect it.
+  `scripts/security_check.py`, gated with no `continue-on-error`; its
+  Markdown/JSON report uploads as a workflow artifact named
+  `security-report-<commit-sha>` on every run — open the run's **Artifacts**
+  section to inspect it. All GitHub Actions in both workflows are pinned to
+  full commit SHAs (with version comments).
 - **Client smoke check**: `scripts/verify_clients.py` launches `server.py`
-  over real stdio, handshakes, lists tools, and calls `starling_status` —
-  asserting booleans-only output and zero dummy-secret leakage (SDK mode;
-  `--raw` forces the JSON-RPC fallback loop).
+  over real stdio, handshakes, lists tools, calls `starling_status`, and
+  verifies rejected arguments return a redacted error without leaking a
+  dummy secret — in both SDK mode (`--require-sdk` in CI) and raw mode
+  (`--raw` forces the JSON-RPC fallback loop).
 
 ```bash
-python -m unittest discover -s tests -v     # offline suite (98 tests)
+python -m unittest discover -s tests -v     # offline suite (149 tests)
 python scripts/security_check.py            # static audit -> security-report.{md,json}
-python scripts/verify_clients.py            # stdio handshake + status (SDK)
+python scripts/verify_clients.py --require-sdk  # stdio handshake + validation (SDK)
 python scripts/verify_clients.py --raw      # …via the fallback transport
+pip-audit --strict -r requirements.txt      # dependency vulnerability audit
 ruff check .                                # lint (pyproject.toml config)
 mypy                                        # gradual type check
 coverage run -m unittest discover -s tests && coverage report
@@ -664,8 +670,8 @@ git check-ignore -v .env secrets/prod.key   # must be ignored
 git ls-files | grep -E '(^|/)\.env($|\.)|(^|/)[^/]+\.key$' | grep -v '\.env\.example$' || echo "no secrets tracked"
 ```
 
-See [SECURITY.md](SECURITY.md) for the threat model (including the
-DNS-rebinding TOCTOU caveat) and private reporting instructions.
+See [SECURITY.md](SECURITY.md) for the threat model (DNS pinning and the
+bounded `ddgs` transport exception) and private reporting instructions.
 
 [![Security Scan](https://github.com/drexBaxesse/starling/actions/workflows/security-scan.yml/badge.svg)](https://github.com/drexBaxesse/starling/actions/workflows/security-scan.yml)
 
