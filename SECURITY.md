@@ -102,24 +102,43 @@ host). It is not a network service and exposes no listening port.
   never commit `data/` or `reports/`. Starling creates the database, backup
   and report directories with restrictive permissions (`0700`) and files
   with `0600` where the OS supports POSIX modes.
-- **Phase 1A evidence model and sanitization.** The entity DB is migrated to
-  schema version 2 via transactional, checksum-recorded migrations.
+- **Phase 1A/2A evidence model, automatic capture and sanitization.** The
+  entity DB is migrated to schema version 3 (source-policy version 2) via
+  transactional, checksum-recorded migrations; historical migration
+  checksums 1 and 2 are unchanged and all historical rows/IDs are preserved.
   Observations, evidence, assessments, assessment sources, source-policy
   rows and audit-log entries are append-only (database triggers reject
-  UPDATE/DELETE); corrections supersede earlier records. Tool transport is
-  not wired to automatic evidence promotion: automatic capture stores raw
-  observations, and only an explicit service call creates an unverified
-  assertion or references a successful tool observation. Transient DNS/HTTP
-  errors cannot support negative evidence or be cached as missing
-  observations. `corroborated`/`verified` assessments
-  require at least two eligible independence groups from the versioned
-  source-policy table (`source_policy`); distinct provider names from the
-  same group (for example `crt.sh` and `certspotter`) count once. Secrets
-  (authorization headers, cookies, tokens, passwords, credentials) are
-  stripped recursively before storage; sanitization failures abort instead
-  of storing raw data. `output_sha256` hashes sanitized stored content.
-  Persisted secrets can still exist in legacy backups made before redaction
-  or in OS-level snapshots — encrypt disks and restrict local access.
+  UPDATE/DELETE); corrections supersede earlier records. Unified dispatch
+  performs best-effort automatic capture of one sanitized observation per
+  tool call in the `default` case only, using registry-controlled source keys
+  and provider identities. Outcomes are `success`, `empty`, `not_found`,
+  `transient_error`, `incomplete`, and `error`; only `success`, `empty`, and
+  `not_found` are promotable, while `asserted` remains manual/external.
+  Capture never creates evidence, links, assessments, entities, or
+  verification, and errors/empty/not-found are never promoted or treated as
+  proof of global absence. `username_enumeration` and `username_probe` are
+  non-eligible source groups; new direct HTTP keys (`http_fingerprint`,
+  `http_page`, `robots_txt`) share `direct_http`; `shodan_internetdb` and
+  `shodan` share `shodan` and are captured as separate provider-scoped
+  observations. Persisted URLs use HTTP(S) origins only (or fixed provider
+  templates/literal paths, with userinfo, query, fragment and
+  identifier/high-entropy path content removed). Advisory `expires_at` is 90
+  days for promotable outcomes and 30 days for `transient_error`,
+  `incomplete`, and `error`; it is not enforced by deletion or redaction.
+  Capture failures are best-effort, never alter visible tool output,
+  `isError`, or `structuredContent`, and emit only safe rate-limited
+  diagnostics/audit metadata. Transient DNS/HTTP errors cannot support
+  negative evidence or be cached as missing observations.
+  `corroborated`/`verified` assessments require at least two eligible
+  independence groups from the versioned source-policy table
+  (`source_policy`); distinct provider names from the same group (for example
+  `crt.sh` and `certspotter`, or the two Shodan provider keys) count once.
+  Secrets (authorization headers, cookies, tokens, passwords, credentials)
+  are stripped recursively before storage; sanitization failures abort
+  instead of storing raw data. `output_sha256` hashes sanitized stored
+  content. Persisted secrets can still exist in legacy backups made before
+  redaction or in OS-level snapshots — encrypt disks and restrict local
+  access.
 
 ### Migrations, backups, rollback and recovery
 
@@ -166,8 +185,9 @@ host). It is not a network service and exposes no listening port.
 
 ## Scope
 
-**In scope:** `server.py`, `utils.py`, `cache.py`, `correlation.py`,
-`evidence.py`, `modules/`, `scripts/`, installers, Dockerfile, CI workflows.
+**In scope:** `server.py`, `utils.py`, `cache.py`, `capture.py`,
+`correlation.py`, `evidence.py`, `modules/`, `scripts/`, installers,
+Dockerfile, CI workflows.
 
 **Out of scope:** the MCP client/host you connect to, upstream APIs'
 security, the optional `sherlock`/`maigret` binaries, data you generated,

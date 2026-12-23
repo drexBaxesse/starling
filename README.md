@@ -108,15 +108,28 @@ prefix/ASN above are samples — real output comes from the live sources.
   `utils.fmt_json()` never truncate a JSON document mid-string; oversized
   output becomes a valid bounded envelope with explicit truncation/count
   metadata, preserving Unicode and escaping correctly.
-- **Phase 1A evidence foundation (storage only).** Versioned SQLite
-  migrations (`PRAGMA user_version`, recorded checksums), inventoried
-  pre-migration backups under `data/backups/`, append-only observations /
-  evidence / assessments / audit rows enforced by database triggers,
-  case-scoped evidence links, fail-closed persistence sanitization, and an
-  explicit versioned source-independence policy. Automatic capture records
-  raw observations only; it never auto-promotes tool output to a verified
-  finding. Corroboration requires at least two eligible independent source
-  groups under policy version 1.
+- **Phase 2A automatic sanitized observation capture (storage only).**
+  Versioned SQLite migrations (`PRAGMA user_version`, recorded checksums),
+  inventoried pre-migration backups under `data/backups/`, append-only
+  observations / evidence / assessments / audit rows enforced by database
+  triggers, case-scoped evidence links, fail-closed persistence
+  sanitization, and an explicit versioned source-independence policy
+  (schema v3, source-policy v2). Unified dispatch records one automatic
+  observation per tool invocation in the `default` case only, using
+  registry-controlled source/provider attribution and the six outcomes
+  `success`, `empty`, `not_found`, `transient_error`, `incomplete`, and
+  `error` (`asserted` remains manual/external). `success`/`empty`/`not_found`
+  are promotable; automatic capture never creates evidence, links,
+  assessments, entities, or verification, and `empty`/`not_found` never
+  imply global absence. `ip_ports` stores separate observations for Shodan
+  InternetDB and the optional full Shodan API. Persisted URLs are minimized
+  to an origin or fixed/provider path with credentials, queries, fragments
+  and identifier-like paths stripped. Advisory `expires_at` is 90 days for
+  promotable outcomes and 30 days for non-promotable outcomes (no automatic
+  deletion or expiry enforcement). Capture failures are best-effort and
+  never alter visible tool output, `isError`, or `structuredContent`.
+  Corroboration requires at least two eligible independent source groups
+  under policy version 2.
 - **Graceful degradation.** A missing library, rate limit or malformed
   upstream payload becomes a short `[error]` string — never a traceback.
 
@@ -157,7 +170,8 @@ prefix/ASN above are samples — real output comes from the live sources.
 | `utils.py` | Output sanitizers + hard cap, `Secrets` loader, `redact_secrets()`, per-host rate limiter, valid-JSON formatting, path resolution |
 | `netguard.py` | Hardened outbound HTTP: URL/DNS validation, pinned sockets, TLS/Host preservation, redirect revalidation, byte caps |
 | `cache.py` | SQLite TTL response cache (values deep-redacted before write) |
-| `correlation.py` | Entity graph (per-case), pivot suggestions, Mermaid/JSON export, Markdown reports |
+| `capture.py` | Phase 2A capture registry/attribution, outcome metadata and fallback classifiers, URL minimization, safe diagnostics |
+| `correlation.py` | Entity graph (per-case), atomic observation/evidence service, pivot suggestions, Mermaid/JSON export, Markdown reports |
 | `modules/domain_recon.py` | crt.sh, DNS, WHOIS, SPF/DMARC/DKIM, typo permutations |
 | `modules/ip_intel.py` | Geolocation, Shodan InternetDB (+optional full API), PTR, RDAP, RIPEstat BGP, VirusTotal |
 | `modules/identity_recon.py` | Email validation/Gravatar, username search, GitHub OSINT, HIBP |
@@ -495,7 +509,7 @@ paths resolve against the project directory, not the process CWD.
 | Variable | Default | Purpose |
 |---|---|---|
 | `STARLING_CACHE_DB` | `data/starling_cache.db` | response cache |
-| `STARLING_ENTITIES_DB` | `data/starling_entities.db` | entity graph + Phase 1A evidence DB |
+| `STARLING_ENTITIES_DB` | `data/starling_entities.db` | entity graph + evidence/observation DB (schema v3) |
 | `STARLING_BACKUP_DIR` | `<db_dir>/backups/` | inventoried pre-migration backups |
 | `STARLING_BACKUP_RETENTION_DAYS` | `7` | automatic backup retention window |
 | `STARLING_BACKUP_MAX` | `5` | recent automatic backups retained |
@@ -636,6 +650,13 @@ DMARC `aspf` regression. Phase 2.0 adds regression coverage for permutation
 transient-note deduplication, partial `username_search` failure disclosure,
 `netguard` DNS-error mapping, unified `web_osint` URL policy and strict
 security-check baseline matching (new warnings and stale entries fail).
+Phase 2A adds regression coverage for registry/provider attribution, all six
+capture outcomes and `expires_at` advisory stamps, metadata validation and
+fail-closed fallback classification, URL/query minimization, dual-provider
+`ip_ports` observations, default-case isolation, atomic capture failures and
+best-effort dispatch parity, safe rate-limited diagnostics/audit records,
+fresh/v0/v1/v2-to-v3 migrations with checksum preservation, backup inventory,
+and immutability triggers.
 
 ## Verification & Self-Audit
 
@@ -664,7 +685,7 @@ of this.
   (`--raw` forces the JSON-RPC fallback loop).
 
 ```bash
-python -m unittest discover -s tests -v     # offline suite (154 tests)
+python -m unittest discover -s tests -v     # offline suite (177 tests)
 python scripts/security_check.py --strict   # static audit -> security-report.{md,json}
 python scripts/verify_clients.py --require-sdk  # stdio handshake + validation (SDK)
 python scripts/verify_clients.py --raw      # …via the fallback transport

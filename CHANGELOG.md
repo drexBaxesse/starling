@@ -8,6 +8,29 @@ All notable changes to Starling are documented here, following
 
 ### Added
 
+- **Phase 2A automatic sanitized observation capture** (`capture.py`,
+  `correlation.py`, `evidence.py`, `server.py`, module output annotations,
+  `tests/test_phase2a.py`): unified MCP dispatch now best-effort captures one
+  immutable, sanitized observation per tool call in the `default` case only,
+  preserving every public tool name/schema/description/prompt and visible
+  `ToolResult` text, `isError`, and `structuredContent`. Capture uses a
+  registry-authoritative source/provider map, query-field allowlists,
+  fail-closed outcome validation/classification, and registry-controlled URL
+  minimization (HTTP(S) origin only, fixed provider templates/literal
+  `/robots.txt`, credentials/query/fragment and identifier/high-entropy path
+  stripping). Added schema version 3 / source-policy version 2 with preserved
+  checksums 1 and 2, v0/v1/v2→v3 migration coverage, fresh schema rebuild with
+  `incomplete` outcome support, and new policy rows
+  (`username_enumeration` and `username_probe` non-eligible;
+  `http_fingerprint`/`http_page`/`robots_txt` under `direct_http`; separate
+  `shodan_internetdb`/`shodan` observations sharing group `shodan`). Six
+  outcomes (`success`, `empty`, `not_found`, `transient_error`, `incomplete`,
+  `error`) are recorded with advisory `expires_at` (90 days promotable, 30
+  days non-promotable); only promotable outcomes can be referenced as
+  observation evidence and automatic capture never creates evidence,
+  assessments, links, entities, or verification. Added safe, rate-limited
+  diagnostics and sanitized audit metadata; capture failures never break
+  dispatch. Offline suite is 177 tests.
 - **Phase 1A evidence foundation** (`evidence.py`, `correlation.py`,
   `tests/test_evidence.py`, docs): versioned SQLite migrations
   (v1 baseline entity graph, v2 evidence/provenance foundation) with
