@@ -1339,3 +1339,59 @@ class WorkflowHardeningTests(unittest.TestCase):
             stale_report = json.load(fh)
         self.assertEqual(stale_report["warnings"], 1)
         self.assertEqual(stale_report["baseline"]["unused"], 1)
+
+    def test_static_security_fallback_checks_only_tool_catalog(self):
+        import importlib.util
+        from pathlib import Path
+        spec = importlib.util.spec_from_file_location(
+            "starling_security_check_static_test",
+            os.path.join(PROJECT, "scripts", "security_check.py"))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+
+        entries = module._static_tool_catalog(Path(PROJECT))
+        by_name = {name: params for name, _rel, _line, params in entries}
+        self.assertIn("starling_status", by_name)
+        self.assertIn("dns_lookup", by_name)
+        self.assertNotIn("build_tools", by_name)
+        self.assertNotIn("_secret_configured", by_name)
+        self.assertEqual(
+            [name for name, _rel, _line, params in entries
+             if module._secret_like_params(params)], [])
+
+        with tempfile.TemporaryDirectory(prefix="starling-sec-static-") as tmp:
+            os.makedirs(os.path.join(tmp, "modules"))
+            with open(os.path.join(tmp, "server.py"), "w", encoding="utf-8") as fh:
+                fh.write(
+                    "import missing_dependency\n"
+                    "from modules import tools\n"
+                    "def build_tools(secrets_obj=None):\n"
+                    "    return [('safe_tool', tools.safe_tool, 'ok'),\n"
+                    "            ('bad_tool', tools.bad_tool, 'bad')]\n")
+            tools_path = os.path.join(tmp, "modules", "tools.py")
+            with open(tools_path, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "def safe_tool(domain):\n"
+                    "    return domain\n"
+                    "def bad_tool(api_key):\n"
+                    "    return api_key\n")
+            fixture = {name: params for name, _rel, _line, params
+                       in module._static_tool_catalog(Path(tmp))}
+            saved_server = sys.modules.pop("server", None)
+            try:
+                fallback_findings = []
+                module._scan_tool_schemas(Path(tmp), fallback_findings)
+            finally:
+                if saved_server is not None:
+                    sys.modules["server"] = saved_server
+        self.assertEqual(fixture["safe_tool"], ["domain"])
+        self.assertEqual(
+            module._secret_like_params(fixture["bad_tool"]), ["api_key"])
+        self.assertEqual(len(fallback_findings), 1)
+        finding = fallback_findings[0]
+        self.assertEqual(finding.severity, "FAIL")
+        self.assertEqual(finding.category, "mcp-schema")
+        self.assertEqual(finding.path, "modules/tools.py")
+        self.assertIn("tool bad_tool accepts secret-like parameter(s): "
+                      "['api_key']", finding.message)
+        self.assertNotIn("safe_tool", finding.message)

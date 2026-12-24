@@ -30,7 +30,7 @@ All notable changes to Starling are documented here, following
   observation evidence and automatic capture never creates evidence,
   assessments, links, entities, or verification. Added safe, rate-limited
   diagnostics and sanitized audit metadata; capture failures never break
-  dispatch. Offline suite is 177 tests.
+  dispatch. Offline suite is 178 tests.
 - **Phase 1A evidence foundation** (`evidence.py`, `correlation.py`,
   `tests/test_evidence.py`, docs): versioned SQLite migrations
   (v1 baseline entity graph, v2 evidence/provenance foundation) with
@@ -52,7 +52,7 @@ All notable changes to Starling are documented here, following
   entity/link IDs, APIs and 98 baseline tests are preserved (120 total
   offline tests). Migration/backup rollback and recovery are documented in
   `SECURITY.md`.
-- CI matrix (Python 3.10/3.11/3.12) with offline tests, `ruff`, `mypy`, and
+- CI matrix (Python 3.11/3.12) with offline tests, `ruff`, `mypy`, and
   coverage reported to the Actions step summary (`.github/workflows/ci.yml`).
 - Security scanning workflow (`.github/workflows/security-scan.yml`):
   AgentAvow (`fail_on: do_not_connect`, PR comments) plus a fallback static
@@ -128,6 +128,14 @@ All notable changes to Starling are documented here, following
 
 ### Fixed
 
+- **CI on Python 3.11.5+:** current `dnspython` and `soupsieve` security-fix
+  releases require Python >=3.11.5, so Python 3.10/early-3.11 support was
+  dropped (`requires-python = ">=3.11.5"`, CI matrix 3.11/3.12) and strict
+  `pip-audit` passes on every tested interpreter. `security_check.py`'s
+  stdlib static fallback now resolves declared `build_tools()` tool schemas
+  from AST instead of scanning internal helpers, so a bare-runner Python
+  without HTTP dependencies no longer false-flags
+  `build_tools(secrets_obj=...)` while still checking real tool parameters.
 - **MCP client compatibility:** unbounded `mcp>=1.2.0` installed the 2.x SDK,
   whose server speaks only the 2026-07-28 protocol revision that
   legacy-handshake clients (older OpenCode, Claude Code/Desktop, Codex,

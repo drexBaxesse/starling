@@ -25,7 +25,7 @@ No API keys are needed for development or testing.
 .venv/bin/mypy
 ```
 
-All of the above must pass. CI repeats them on Python 3.10/3.11/3.12.
+All of the above must pass. CI repeats them on Python 3.11/3.12.
 
 ## Style & architecture rules (please keep them)
 

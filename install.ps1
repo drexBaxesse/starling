@@ -11,7 +11,7 @@
     All JSON is generated with json.dumps so backslashes are escaped correctly.
 
 .PARAMETER Python
-    Optional path to a Python 3.10+ interpreter. Defaults to py/python/python3
+    Optional path to a Python 3.11.5+ interpreter. Defaults to py/python/python3
     found on PATH.
 
 .EXAMPLE
@@ -70,13 +70,13 @@ if (-not $Python) {
     }
 }
 if (-not $Python) {
-    throw "Python 3.10+ not found. Install Python or pass -Python C:\path\to\python.exe"
+    throw "Python 3.11.5+ not found. Install Python or pass -Python C:\path\to\python.exe"
 }
 
-& $Python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)"
+& $Python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11, 5) else 1)"
 if ($LASTEXITCODE -ne 0) {
     & $Python -V
-    throw "Python 3.10 or newer is required."
+    throw "Python 3.11.5 or newer is required."
 }
 
 $VenvDir = Join-Path $Project ".venv"

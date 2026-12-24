@@ -280,6 +280,112 @@ def _secret_like_params(params):
     return bad
 
 
+def _static_module_path(root, module):
+    if module.startswith("modules."):
+        parts = module.split(".")
+        if len(parts) == 2:
+            return root / "modules" / f"{parts[1]}.py"
+    elif "." not in module:
+        return root / f"{module}.py"
+    return None
+
+
+def _static_function_params(node):
+    args = node.args
+    params = [
+        arg.arg for arg in
+        [*args.posonlyargs, *args.args, *args.kwonlyargs]
+    ]
+    if args.vararg is not None:
+        params.append(args.vararg.arg)
+    if args.kwarg is not None:
+        params.append(args.kwarg.arg)
+    return params
+
+
+def _static_tool_catalog(root):
+    """Resolve build_tools() tuples from source without importing the server.
+
+    The live probe inspects only callables in ``server.TOOLS``. This fallback
+    mirrors that catalog resolution (module-qualified references and helpers
+    defined in server.py), so internal dependency-injection helpers such as
+    ``build_tools(secrets_obj=...)`` are not mistaken for MCP tool schemas.
+    """
+    server_path = root / "server.py"
+    if not server_path.is_file():
+        return []
+    try:
+        server_tree = ast.parse(
+            server_path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, SyntaxError):
+        return []
+    imports = {}
+    for node in server_tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                bound = alias.asname or alias.name.split(".")[0]
+                imports[bound] = alias.name if alias.asname else bound
+        elif isinstance(node, ast.ImportFrom):
+            base = node.module or ""
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                bound = alias.asname or alias.name
+                imports[bound] = f"{base}.{alias.name}" if base else alias.name
+    build_tools = next((
+        node for node in server_tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name == "build_tools"), None)
+    if build_tools is None:
+        return []
+    module_cache = {"server.py": {
+        node.name: node for node in server_tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}}
+
+    def module_function(module, name):
+        path = _static_module_path(root, module)
+        if path is None or not path.is_file():
+            return None, None
+        key = str(path)
+        if key not in module_cache:
+            try:
+                tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, SyntaxError):
+                module_cache[key] = {}
+            else:
+                module_cache[key] = {
+                    node.name: node for node in tree.body
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+        return module_cache[key].get(name), path
+
+    entries = []
+    for node in ast.walk(build_tools):
+        if not (isinstance(node, ast.Tuple) and len(node.elts) == 3):
+            continue
+        name_node, target, _description = node.elts
+        if not (isinstance(name_node, ast.Constant)
+                and isinstance(name_node.value, str)):
+            continue
+        if isinstance(target, ast.Name):
+            func, path = module_function("server", target.id)
+        elif isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
+            module = imports.get(target.value.id)
+            if not module:
+                continue
+            func, path = module_function(module, target.attr)
+        else:
+            continue
+        if func is None or path is None:
+            continue
+        entries.append((
+            name_node.value,
+            str(path.relative_to(root)),
+            func.lineno,
+            [p for p in _static_function_params(func) if p not in ("self", "cls")],
+        ))
+    return entries
+
+
 def _scan_tool_schemas(root, findings):
     # Live check first: import the real catalog exactly as clients see it.
     sys.path.insert(0, str(root))
@@ -318,25 +424,22 @@ def _scan_tool_schemas(root, findings):
         if str(root) in sys.path:
             sys.path.remove(str(root))
 
-    # Static fallback: any function parameter named like a credential.
-    param_re = re.compile(r"def\s+\w+\(([^)]*)\)", re.S)
-    for path in [root / "server.py", root / "correlation.py"]:
-        if not path.is_file():
-            continue
-        text = path.read_text(encoding="utf-8", errors="replace")
-        for match in param_re.finditer(text):
-            params = [p.split(":")[0].split("=")[0].strip()
-                      for p in match.group(1).split(",")]
-            bad = _secret_like_params([p for p in params if p and p != "self"])
-            if bad:
-                findings.append(Finding(
-                    "FAIL", "mcp-schema", str(path.relative_to(root)), 0,
-                    f"function accepts secret-like parameter(s): {bad} "
-                    f"(live import also failed: {static_error})"))
-                return
-    findings.append(Finding(
-        "WARN", "mcp-schema", "server.py", 0,
-        "could not import live tool catalog for schema check"))
+    # Static fallback: resolve the declared tool catalog and inspect only the
+    # parameters of callables registered in build_tools().
+    entries = _static_tool_catalog(root)
+    if not entries:
+        findings.append(Finding(
+            "WARN", "mcp-schema", "server.py", 0,
+            f"could not statically resolve tool catalog "
+            f"(live import failed: {static_error})"))
+        return
+    for name, rel, line, params in entries:
+        bad = _secret_like_params(params)
+        if bad:
+            findings.append(Finding(
+                "FAIL", "mcp-schema", rel, line,
+                f"tool {name} accepts secret-like parameter(s): {bad} "
+                f"(live import failed: {static_error})"))
 
 
 def _scan_git_hygiene(root, findings):

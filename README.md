@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/drexBaxesse/starling/actions/workflows/ci.yml/badge.svg)](https://github.com/drexBaxesse/starling/actions/workflows/ci.yml)
 [![Security Scan](https://github.com/drexBaxesse/starling/actions/workflows/security-scan.yml/badge.svg)](https://github.com/drexBaxesse/starling/actions/workflows/security-scan.yml)
-![Python 3.10–3.12](https://img.shields.io/badge/Python%203.10--3.12-blue)
+![Python 3.11–3.12](https://img.shields.io/badge/Python%203.11--3.12-blue)
 ![License: GPL-3.0-only](https://img.shields.io/badge/License-GPLv3-green)
 ![MCP Compatible](https://img.shields.io/badge/MCP-Compatible-8A2BE2)
 ![Keyless + Optional API Keys](https://img.shields.io/badge/Keyless%20%2B%20Optional%20API%20Keys-orange)
@@ -663,7 +663,7 @@ and immutability triggers.
 Don't trust — verify, locally or in CI. No API keys are required for any
 of this.
 
-- **CI** (`ci.yml`, badge at top): offline unit tests on Python 3.10/3.11/
+- **CI** (`ci.yml`, badge at top): offline unit tests on Python 3.11/
   3.12, `pip-audit --strict -r requirements.txt`, SDK and raw JSON-RPC
   client verification (`verify_clients.py --require-sdk` and `--raw`),
   `ruff check`, `mypy`, and coverage (`coverage run` + `coverage report`
@@ -685,7 +685,7 @@ of this.
   (`--raw` forces the JSON-RPC fallback loop).
 
 ```bash
-python -m unittest discover -s tests -v     # offline suite (177 tests)
+python -m unittest discover -s tests -v     # offline suite (178 tests)
 python scripts/security_check.py --strict   # static audit -> security-report.{md,json}
 python scripts/verify_clients.py --require-sdk  # stdio handshake + validation (SDK)
 python scripts/verify_clients.py --raw      # …via the fallback transport

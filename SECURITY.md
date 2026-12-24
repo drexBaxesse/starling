@@ -227,4 +227,4 @@ exactly by the reviewed baseline (`scripts/security_check_baseline.json`,
 currently the two list-argv `subprocess-review` sites) or on a stale
 baseline entry. `ci.yml` runs `pip-audit --strict`, SDK and raw JSON-RPC client
 verification, offline tests, `ruff`, `mypy`, and coverage on Python
-3.10–3.12. All workflow Actions are pinned to full commit SHAs.
+3.11–3.12. All workflow Actions are pinned to full commit SHAs.

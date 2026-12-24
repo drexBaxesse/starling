@@ -13,7 +13,7 @@ version = "0.1.0"
 description = "Atomic clearnet OSINT MCP server with a zero-leak optional API-key architecture"
 readme = "README.md"
 license = { text = "GPL-3.0-only" }
-requires-python = ">=3.10"
+requires-python = ">=3.11.5"
 dependencies = [
     "mcp>=1.2.0,<2.0.0",
     "httpx>=0.27.0,<1.0.0",
@@ -34,7 +34,7 @@ packages = ["modules"]
 # --------------------------------------------------------------------------- #
 [tool.ruff]
 line-length = 100
-target-version = "py310"
+target-version = "py311"
 exclude = [
     ".venv",
     "data",
@@ -54,7 +54,7 @@ quote-style = "double"
 # imports (httpx, whois, mcp v2 shim, ...) may be missing stubs.
 # --------------------------------------------------------------------------- #
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.11"
 files = ["server.py", "utils.py", "cache.py", "capture.py", "correlation.py", "evidence.py", "netguard.py", "modules", "scripts"]
 exclude = "(^|/)(\\.venv|data|reports|__pycache__)(/|$)"
 ignore_missing_imports = true

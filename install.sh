@@ -49,10 +49,10 @@ if [ -z "$PYTHON_BIN" ]; then
     fi
   done
 fi
-[ -n "$PYTHON_BIN" ] || die "Python 3.10+ not found; install Python or set PYTHON=/path/to/python3"
+[ -n "$PYTHON_BIN" ] || die "Python 3.11.5+ not found; install Python or set PYTHON=/path/to/python3"
 
-"$PYTHON_BIN" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' \
-  || die "Python 3.10 or newer is required (found $("$PYTHON_BIN" -V 2>&1))"
+"$PYTHON_BIN" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11, 5) else 1)' \
+  || die "Python 3.11.5 or newer is required (found $("$PYTHON_BIN" -V 2>&1))"
 
 VENV_DIR="$SCRIPT_DIR/.venv"
 VENV_PY="$VENV_DIR/bin/python"
